@@ -1,0 +1,21 @@
+{
+  "name": "@aicrew/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "studio": "./src/main.ts"
+  },
+  "exports": {
+    ".": "./src/main.ts"
+  },
+  "dependencies": {
+    "@aicrew/shared": "workspace:*",
+    "@aicrew/control-plane": "workspace:*",
+    "@aicrew/worker": "workspace:*",
+    "@aicrew/persistence": "workspace:*",
+    "@aicrew/providers": "workspace:*",
+    "@aicrew/adapters": "workspace:*",
+    "@aicrew/security": "workspace:*"
+  }
+}

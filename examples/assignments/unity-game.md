@@ -1,0 +1,1 @@
+Create a small Unity 3D game: the player controls a ball on a platform, collects 10 coins within 60 seconds while avoiding moving obstacles, sees score and remaining time in a HUD, and can restart after winning or losing. Include EditMode tests for the scoring and timer logic and a macOS build.

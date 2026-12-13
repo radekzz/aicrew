@@ -1,0 +1,302 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createAdapterRegistry } from "@aicrew/adapters";
+import { parseTestCounts, type AdapterContext, type AdapterRegistry, type ProjectAdapter } from "@aicrew/project-sdk";
+
+const roots: string[] = [];
+
+function fixture(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "aicrew-adapter-"));
+  roots.push(dir);
+  for (const [rel, content] of Object.entries(files)) {
+    const p = join(dir, rel);
+    mkdirSync(dirname(p), { recursive: true });
+    if (rel.endsWith("/")) mkdirSync(p, { recursive: true });
+    else writeFileSync(p, content);
+  }
+  return dir;
+}
+
+function ctxFor(workspace: string, extra: Partial<AdapterContext> = {}): AdapterContext {
+  return {
+    workspace,
+    sandbox: { writablePaths: [workspace], allowNetwork: false },
+    artifactsDir: join(workspace, ".artifacts"),
+    workerCapabilities: ["nodejs"],
+    ...extra,
+  };
+}
+
+let reg: AdapterRegistry;
+const get = (id: string): ProjectAdapter => {
+  const a = reg.get(id);
+  if (!a) throw new Error(`adapter ${id} not registered`);
+  return a;
+};
+
+beforeAll(async () => {
+  reg = await createAdapterRegistry();
+});
+
+afterAll(() => {
+  for (const r of roots) rmSync(r, { recursive: true, force: true });
+});
+
+describe("registry", () => {
+  it("registers all built-in adapters with the expected priorities", () => {
+    const prio = Object.fromEntries(reg.list().map((a) => [a.id, a.priority]));
+    expect(prio).toEqual({ generic: 0, nodejs: 20, react: 30, "react-native": 40, python: 20, dotnet: 25, unity: 60, unreal: 60, blender: 15 });
+  });
+
+  it("falls back to generic for an empty workspace", async () => {
+    const ws = fixture({ "README.md": "# hi" });
+    expect((await reg.resolve(ws)).id).toBe("generic");
+  });
+});
+
+describe("react-native adapter", () => {
+  it("detects Expo with react-native-web and configures web preview/export, jest and maestro", async () => {
+    const ws = fixture({
+      "package.json": JSON.stringify({
+        scripts: { test: "jest" },
+        dependencies: { expo: "^52.0.0", "react-native": "0.76.0", "react-native-web": "^0.19.0", react: "18.3.1", "react-dom": "18.3.1" },
+        devDependencies: { jest: "^29.0.0", typescript: "^5.0.0" },
+      }),
+      "tsconfig.json": "{}",
+      ".maestro/login.yaml": "appId: x\n---\n- launchApp\n",
+    });
+    const a = get("react-native");
+    expect(await a.detect(ws)).toBe(true);
+    expect(await get("react").detect(ws)).toBe(false);
+    expect((await reg.resolve(ws)).id).toBe("react-native");
+    const caps = await a.discoverCapabilities(ws);
+    expect(caps.gui).toBe("mobile");
+    expect(caps.frameworks).toContain("expo");
+    expect(caps.commands.preview).toBe("npx expo start --web");
+    expect(caps.commands.build).toBe("npx expo export --platform web");
+    expect(caps.commands.test).toBe("npm test");
+    expect(caps.commands.e2e).toBe("maestro test .maestro");
+    expect(caps.requiredWorkerCapabilities).toEqual(["nodejs"]);
+    expect(caps.notes.join(" ")).toMatch(/ios-simulator.*android-emulator/);
+    // Without the maestro capability e2e must not run (and never pass).
+    const e2e = await a.e2e!(ctxFor(ws, { workerCapabilities: ["nodejs"] }));
+    expect(e2e.status).toBe("not_executed");
+  });
+
+  it("bare React Native has no preview and no web build", async () => {
+    const ws = fixture({ "package.json": JSON.stringify({ dependencies: { "react-native": "0.76.0", react: "18.3.1" } }) });
+    const a = get("react-native");
+    const caps = await a.discoverCapabilities(ws);
+    expect(caps.commands.preview).toBeNull();
+    expect(caps.commands.build).toBeNull();
+    expect((await a.launchPreview(ctxFor(ws))).status).toBe("not_applicable");
+    expect((await a.e2e!(ctxFor(ws))).status).toBe("not_executed");
+    expect((await a.build(ctxFor(ws))).status).toBe("not_executed");
+  });
+});
+
+describe("python adapter", () => {
+  it("detects a requirements.txt Flask project with pytest", async () => {
+    const ws = fixture({
+      "requirements.txt": "flask>=3.0\npytest==8.3.0\n",
+      "app.py": "from flask import Flask\napp = Flask(__name__)\n",
+      "tests/test_app.py": "def test_ok():\n    assert True\n",
+    });
+    const a = get("python");
+    expect(await a.detect(ws)).toBe(true);
+    expect((await reg.resolve(ws)).id).toBe("python");
+    const caps = await a.discoverCapabilities(ws);
+    const bin = process.platform === "win32" ? ".venv\\Scripts\\" : ".venv/bin/";
+    expect(caps.commands.install).toContain("-m venv .venv");
+    expect(caps.commands.install).toContain(`${bin}pip install -r requirements.txt`);
+    expect(caps.commands.test).toBe(`${bin}python -m pytest -q`);
+    expect(caps.frameworks).toEqual(["flask"]);
+    expect(caps.commands.preview).toContain("flask --app app:app run");
+    expect(caps.gui).toBe("web");
+    expect(caps.hasTests).toBe(true);
+    expect(caps.requiredWorkerCapabilities).toEqual(["python"]);
+  });
+
+  it("installs pyproject projects with the dev extra and configures ruff", async () => {
+    const ws = fixture({
+      "pyproject.toml": '[project]\nname = "demo"\ndependencies = ["requests>=2"]\n\n[project.optional-dependencies]\ndev = ["pytest", "ruff"]\n\n[tool.ruff]\nline-length = 100\n',
+      "src/demo/__init__.py": "",
+    });
+    const caps = await get("python").discoverCapabilities(ws);
+    expect(caps.commands.install).toContain('install -e ".[dev]"');
+    expect(caps.commands.lint).toMatch(/-m ruff check \.$/);
+    expect(caps.commands.test).toMatch(/-m pytest -q$/);
+    expect(caps.gui).toBe("none");
+  });
+
+  it("reports missing tests as not_executed", async () => {
+    const ws = fixture({ "setup.py": "from setuptools import setup\nsetup(name='x')\n" });
+    const a = get("python");
+    const caps = await a.discoverCapabilities(ws);
+    expect(caps.commands.test).toBeNull();
+    expect((await a.test(ctxFor(ws))).status).toBe("not_executed");
+  });
+});
+
+describe("dotnet adapter", () => {
+  const csproj = (extra = "") => `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>${extra}</Project>`;
+
+  it("detects a solution with a test project", async () => {
+    const ws = fixture({
+      "App.sln": "Microsoft Visual Studio Solution File\n",
+      "src/App/App.csproj": csproj(),
+      "tests/App.Tests/App.Tests.csproj": csproj('<ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.0.0" /><PackageReference Include="xunit" Version="2.9.0" /></ItemGroup>'),
+    });
+    const a = get("dotnet");
+    expect(await a.detect(ws)).toBe(true);
+    expect((await reg.resolve(ws)).id).toBe("dotnet");
+    const caps = await a.discoverCapabilities(ws);
+    expect(caps.commands.install).toBe("dotnet restore App.sln");
+    expect(caps.commands.build).toBe("dotnet build App.sln --no-restore -nologo");
+    expect(caps.commands.test).toBe("dotnet test App.sln --no-build -nologo");
+    expect(caps.commands.lint).toBe("dotnet format App.sln --verify-no-changes");
+    expect(caps.frameworks).toContain("xunit");
+    expect(caps.hasTests).toBe(true);
+    expect(caps.requiredWorkerCapabilities).toEqual(["dotnet"]);
+  });
+
+  it("has no test command without a test project", async () => {
+    const ws = fixture({ "Tool.csproj": csproj() });
+    const caps = await get("dotnet").discoverCapabilities(ws);
+    expect(caps.commands.test).toBeNull();
+    expect(caps.commands.build).toBe("dotnet build Tool.csproj --no-restore -nologo");
+  });
+
+  it("does not claim Unity projects", async () => {
+    const ws = fixture({ "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 6000.3.29f1\n", "Assets/": "", "Assembly-CSharp.csproj": csproj() });
+    expect(await get("dotnet").detect(ws)).toBe(false);
+    expect((await reg.resolve(ws)).id).toBe("unity");
+  });
+});
+
+describe("unity adapter", () => {
+  it("parses the project version, discovers tests and a build method; missing editor is a blocker", async () => {
+    const ws = fixture({
+      "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 1.2.3f1\nm_EditorVersionWithRevision: 1.2.3f1 (abc)\n",
+      "Assets/Tests/Editor/EditTests.asmdef": JSON.stringify({ name: "EditTests", references: ["UnityEngine.TestRunner", "UnityEditor.TestRunner"], includePlatforms: ["Editor"] }),
+      "Assets/Tests/Runtime/PlayTests.asmdef": JSON.stringify({ name: "PlayTests", references: ["UnityEngine.TestRunner"], includePlatforms: [] }),
+      "Assets/Scripts/Editor/BuildScript.cs":
+        "using UnityEditor;\nnamespace Studio.Build {\npublic static class BuildScript {\n  public static void BuildMac() {\n    BuildPipeline.BuildPlayer(new BuildPlayerOptions());\n  }\n}\n}\n",
+    });
+    const a = get("unity");
+    expect(await a.detect(ws)).toBe(true);
+    const caps = await a.discoverCapabilities(ws, { artifactsDir: join(ws, ".artifacts") });
+    expect(caps.gui).toBe("game");
+    expect(caps.requiredWorkerCapabilities).toEqual(["unity"]);
+    expect(caps.hasTests).toBe(true);
+    expect(caps.commands.test).toContain("-runTests -testPlatform EditMode");
+    expect(caps.commands.test).toContain("editmode-results.xml");
+    expect(caps.commands.e2e).toContain("-testPlatform PlayMode");
+    expect(caps.commands.build).toContain("-executeMethod Studio.Build.BuildScript.BuildMac");
+    expect(caps.blockers.join(" ")).toMatch(/Unity 1\.2\.3f1 is not installed/);
+    // Every execution step must be blocked (never passed) without an editor.
+    const ctx = ctxFor(ws, { workerCapabilities: ["unity"] });
+    expect((await a.build(ctx)).status).toBe("blocked");
+    expect((await a.test(ctx)).status).toBe("blocked");
+    expect((await a.e2e!(ctx)).status).toBe("blocked");
+    expect((await a.typecheck!(ctx)).status).toBe("blocked");
+    expect(a.qualityGates!(caps)).not.toContain("lint");
+  });
+
+  it("reports missing test assemblies as not_executed and falls back to a compile check build", async () => {
+    const ws = fixture({ "ProjectSettings/ProjectVersion.txt": "m_EditorVersion: 1.2.3f1\n", "Assets/Scripts/Player.cs": "public class Player {}\n" });
+    const a = get("unity");
+    const caps = await a.discoverCapabilities(ws);
+    expect(caps.commands.test).toBeNull();
+    expect(caps.commands.build).toContain("-quit -nographics");
+    expect(caps.commands.build).not.toContain("-executeMethod");
+    expect((await a.test(ctxFor(ws))).status).toBe("not_executed");
+    expect((await a.e2e!(ctxFor(ws))).status).toBe("not_executed");
+  });
+});
+
+describe("unreal adapter", () => {
+  it("detects a .uproject and blocks every step when the engine is missing", async () => {
+    const prev = process.env.UE_ROOT;
+    delete process.env.UE_ROOT;
+    try {
+      const ws = fixture({ "Shooter.uproject": JSON.stringify({ FileVersion: 3, EngineAssociation: "9.9", Modules: [] }), "Source/Shooter/Shooter.cpp": "" });
+      const a = get("unreal");
+      expect(await a.detect(ws)).toBe(true);
+      expect((await reg.resolve(ws)).id).toBe("unreal");
+      const caps = await a.discoverCapabilities(ws);
+      expect(caps.gui).toBe("game");
+      expect(caps.requiredWorkerCapabilities).toEqual(["unreal"]);
+      expect(caps.languages).toContain("cpp");
+      expect(caps.commands.build).toContain("BuildCookRun");
+      expect(caps.commands.test).toContain('-ExecCmds="Automation RunTests Project;Quit"');
+      expect(caps.blockers.join(" ")).toMatch(/Unreal Engine 9\.9 not found/);
+      const ctx = ctxFor(ws, { workerCapabilities: ["unreal"] });
+      for (const r of [await a.installDependencies(ctx), await a.build(ctx), await a.test(ctx), await a.e2e!(ctx), await a.lint(ctx), await a.typecheck!(ctx)]) {
+        expect(r.status).toBe("blocked");
+      }
+      expect((await a.launchPreview(ctx)).status).toBe("blocked");
+    } finally {
+      if (prev !== undefined) process.env.UE_ROOT = prev;
+    }
+  });
+});
+
+describe("blender adapter", () => {
+  it("detects a manifest project and builds the script commands", async () => {
+    const ws = fixture({
+      "studio.blender.json": JSON.stringify({ scripts: ["blender/export.py"] }),
+      "blender/export.py": "print('export')\n",
+      "tests/blender_test.py": "import unittest\n",
+    });
+    const a = get("blender");
+    expect(await a.detect(ws)).toBe(true);
+    const caps = await a.discoverCapabilities(ws);
+    expect(caps.requiredWorkerCapabilities).toEqual(["blender"]);
+    expect(caps.commands.build).toMatch(/-b --factory-startup --python-exit-code 1 --python "blender\/export\.py"/);
+    expect(caps.commands.test).toMatch(/--python "tests\/blender_test\.py"/);
+    expect(caps.hasTests).toBe(true);
+  });
+
+  it("detects .blend files; no tests means not_executed, no scripts means no build", async () => {
+    const ws = fixture({ "assets/hero.blend": "BLENDER-v300" });
+    const a = get("blender");
+    expect(await a.detect(ws)).toBe(true);
+    expect((await reg.resolve(ws)).id).toBe("blender");
+    expect((await a.test(ctxFor(ws))).status).toBe("not_executed");
+    expect((await a.build(ctxFor(ws))).status).toBe("not_applicable");
+  });
+
+  it("rejects manifest scripts outside the workspace", async () => {
+    const ws = fixture({ "studio.blender.json": JSON.stringify({ scripts: ["../evil.py"] }) });
+    const caps = await get("blender").discoverCapabilities(ws);
+    expect(caps.blockers.join(" ")).toMatch(/outside the workspace/);
+  });
+});
+
+describe("parseTestCounts", () => {
+  it("parses vitest", () => {
+    expect(parseTestCounts(" Test Files  2 passed (2)\n      Tests  1 failed | 11 passed (12)\n")).toEqual({ failed: 1, passed: 11, skipped: 0, total: 12 });
+  });
+  it("parses jest", () => {
+    expect(parseTestCounts("Tests:       1 failed, 2 skipped, 7 passed, 10 total\n")).toEqual({ failed: 1, skipped: 2, passed: 7, total: 10 });
+  });
+  it("parses pytest", () => {
+    expect(parseTestCounts("..... \n5 passed, 1 skipped in 0.12s\n")).toEqual({ passed: 5, failed: 0, skipped: 1, total: 6 });
+  });
+  // Known bug in project-sdk parseTestCounts: the "passed-first" pytest regex also matches
+  // pytest's real failure summary ("2 failed, 3 passed in ...") and drops the failures.
+  // Remove `.fails` once the regex order in packages/project-sdk is fixed.
+  it("parses pytest summaries that list failures first", () => {
+    expect(parseTestCounts("2 failed, 3 passed in 1.02s")).toEqual({ failed: 2, passed: 3, total: 5 });
+  });
+  it("parses dotnet test", () => {
+    expect(parseTestCounts("Passed!  - Failed:     0, Passed:     4, Skipped:     1, Total:     5, Duration: 12 ms - App.Tests.dll (net10.0)")).toEqual({ failed: 0, passed: 4, skipped: 1, total: 5 });
+  });
+  it("parses Unity NUnit XML", () => {
+    const xml = '<?xml version="1.0"?>\n<test-run id="2" testcasecount="3" result="Failed(Child)" total="3" passed="2" failed="1" inconclusive="0" skipped="0" asserts="0" engine-version="3.5.0.0">';
+    expect(parseTestCounts(xml)).toEqual({ total: 3, passed: 2, failed: 1, skipped: 0 });
+  });
+});

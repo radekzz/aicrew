@@ -1,0 +1,15 @@
+{
+  "name": "@aicrew/adapter-react-native",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aicrew/shared": "workspace:*",
+    "@aicrew/project-sdk": "workspace:*",
+    "@aicrew/security": "workspace:*",
+    "@aicrew/adapter-nodejs": "workspace:*"
+  }
+}

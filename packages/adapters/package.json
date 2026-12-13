@@ -1,0 +1,22 @@
+{
+  "name": "@aicrew/adapters",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aicrew/adapter-generic": "workspace:*",
+    "@aicrew/adapter-nodejs": "workspace:*",
+    "@aicrew/adapter-react": "workspace:*",
+    "@aicrew/adapter-react-native": "workspace:*",
+    "@aicrew/adapter-python": "workspace:*",
+    "@aicrew/adapter-dotnet": "workspace:*",
+    "@aicrew/adapter-unity": "workspace:*",
+    "@aicrew/adapter-unreal": "workspace:*",
+    "@aicrew/adapter-blender": "workspace:*",
+    "@aicrew/project-sdk": "workspace:*",
+    "@aicrew/shared": "workspace:*"
+  }
+}

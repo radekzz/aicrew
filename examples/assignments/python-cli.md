@@ -1,0 +1,1 @@
+Create a Python command-line tool `csvstats` that reads a CSV file and prints per-column statistics (count, missing, min, max, mean for numeric columns, top values for text columns) as a table or JSON (--json). Package it with pyproject.toml, include pytest tests and a README with usage examples. Python 3.11+, standard library only.

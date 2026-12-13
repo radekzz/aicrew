@@ -1,0 +1,48 @@
+{
+  "name": "aicrew-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AICrew - autonomous, local-first, multi-agent software development studio",
+  "type": "module",
+  "packageManager": "pnpm@12.29.0",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "setup": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts setup",
+    "doctor": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts doctor",
+    "dev": "node --disable-warning=ExperimentalWarning scripts/dev.ts",
+    "build": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts build-dashboard",
+    "start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts start",
+    "studio:start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts start",
+    "server:start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts server",
+    "worker:start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts worker",
+    "studio": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc --noEmit -p apps/dashboard/tsconfig.json",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:e2e": "vitest run tests/e2e"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.0",
+    "pino": "^10.0.0"
+  },
+  "dependencies": {
+    "@aicrew/shared": "workspace:*",
+    "@aicrew/persistence": "workspace:*",
+    "@aicrew/orchestrator": "workspace:*",
+    "@aicrew/security": "workspace:*",
+    "@aicrew/git-manager": "workspace:*",
+    "@aicrew/project-sdk": "workspace:*",
+    "@aicrew/provider-sdk": "workspace:*",
+    "@aicrew/providers": "workspace:*",
+    "@aicrew/adapters": "workspace:*",
+    "@aicrew/skills-engine": "workspace:*",
+    "@aicrew/agent-runtime": "workspace:*",
+    "@aicrew/control-plane": "workspace:*",
+    "@aicrew/worker": "workspace:*"
+  }
+}

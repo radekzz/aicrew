@@ -1,0 +1,126 @@
+# AICrew Studio - Architecture
+
+AICrew Studio is a local-first, distributed, autonomous software-development studio. A lightweight **control plane** owns all workflow state; **workers** (the same machine in standalone mode, or other machines) run everything expensive: AI agent sessions, builds, tests, browsers and engines.
+
+```
+                      ┌──────────────────────────────────────────────┐
+  Browser (dashboard) │ Control plane (apps/control-plane)           │
+  ── HTTPS/WS ───────▶│  Fastify REST + /ws event stream             │
+   admin token        │  Orchestrator (durable state machine)        │
+                      │  SQLite (node:sqlite, WAL) + project memory  │
+                      │  no inference / builds / browsers            │
+                      └──────────────▲───────────────────────────────┘
+                                     │ outbound HTTP(S) only, worker token
+           register · heartbeat · long-poll lease · logs · artifacts · complete
+                                     │
+        ┌────────────────────────────┴───────────────────────────────┐
+        │ Worker (apps/worker) - one per machine                     │
+        │  capability detection · resource sampling · lease loop     │
+        │  agent-runtime: context assembly → AI provider → commit    │
+        │  project adapters: install/build/test/preview/visual       │
+        │  git worktree per task · sandboxed commands · Playwright   │
+        └────────────────────────────────────────────────────────────┘
+```
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `apps/control-plane` | Fastify server: dashboard API, worker protocol, WebSocket events, static dashboard, recovery and tick loop |
+| `apps/worker` | Worker runtime: capability detection, resource sampling, lease loop, log streaming, durable pending completions |
+| `apps/cli` | `studio` CLI: `setup`, `doctor`, `start`, `server`, `worker`, `project …`, `build-dashboard` |
+| `apps/dashboard` | React 19 + Vite + Tailwind v4 dashboard (React Flow DAG, xterm logs, react-query, WS live updates) |
+| `packages/shared` | Zod schemas (domain, worker protocol, strict agent outputs), config, utilities, secret redaction |
+| `packages/persistence` | SQLite migrations and `Store` (projects, tasks, executions, logs, events, workers, provider state, gates, findings, artifacts, criteria, memory docs, roles, audit, lessons) |
+| `packages/orchestrator` | `Orchestrator` engine, provider routing, quality-gate evaluation, prompts, reports, project memory, role/skill/workflow catalog |
+| `packages/agent-runtime` | Worker-side task execution (`executeTask`): agent tasks, integration, quality evidence, visual verification, delivery |
+| `packages/provider-sdk` | `AIProvider` contract, error classification, provider registry, CLI helpers |
+| `providers/*` | Claude Code, Codex, Ollama, OpenCode adapters (subscription / local only) |
+| `packages/project-sdk` | `ProjectAdapter` contract, test-output parsing, preview server helpers |
+| `adapters/*` | generic, Node.js, React/Vite, React Native/Expo, Python, .NET, Unity, Unreal, Blender |
+| `packages/git-manager` | Repository preparation, worktrees, commits, merges, conflict detection, rollback, remote sync |
+| `packages/security` | OS sandbox (Seatbelt / bubblewrap), command policy, scrubbed environment, process control, audit hooks |
+| `packages/skills-engine` | Loading agent definitions, skills and workflow profiles from Markdown + YAML front matter |
+| `agents/` | 23 agent roles (management / engineering / quality) |
+| `skills/` | 21 reusable skills |
+| `workflows/` | Workflow profiles (standard, prototype, thorough, game) |
+| `tests/` | unit, integration (recovery, security), e2e (full pipeline with scripted providers) |
+
+Deviation from the suggested layout (spec §25): there is no separate `packages/observability`; structured logging (pino), metrics (`Store.metrics`, `/api/system`), events and the audit log live in `persistence` and the control plane, which keeps the dependency graph smaller.
+
+## Architecture decision records
+
+### ADR-001: Custom durable state machine over SQLite (no agent framework)
+
+**Context.** The spec requires durable, restartable, event-driven orchestration with a task DAG, bounded retries, fingerprinting, strategy changes, deadlock detection, distributed leasing and resource-aware scheduling, while running the control plane in ~128-256 MB on a 16 GB laptop.
+
+**Options evaluated.**
+- *LangGraph (JS)* - graph runtime with checkpointers; designed around in-process LLM calls via API SDKs. Our "LLM calls" are long-running CLI sessions on remote workers that last minutes and must survive control-plane restarts. Leasing, heartbeats, worker capabilities and resource limits would all be custom anyway.
+- *CrewAI / AutoGen* - Python, conversation-centric, assume API-key LLM access; state lives in memory/conversations, which the spec explicitly forbids ("workflow state must not depend only on an LLM conversation").
+- *OpenHands* - a full agent runtime with Docker sandboxes; heavy (Docker mandatory) and overlaps with what Claude Code / Codex CLIs already do well.
+- *Temporal / BullMQ + Redis* - durable, but mandatory extra infrastructure (spec forbids mandatory Redis/Docker).
+
+**Decision.** A small custom engine: every task is a row with a status (`PENDING → READY → QUEUED → RUNNING → REVIEW → … → COMPLETED/FAILED/BLOCKED/CANCELLED`), state transitions use compare-and-set updates in SQLite transactions, and an idempotent `advance()` is driven by a 2 s tick and by completions. Recovery after restart is just "re-run `advance()` + expire stale leases". AI work is delegated to the vendors' own agent CLIs (Claude Code, Codex), which already provide tool use, editing and sandboxes.
+
+**Consequences.** ~1.5k lines of engine code we own and test; no extra services; restart-safe by construction. We must maintain the scheduling logic ourselves (covered by integration tests).
+
+### ADR-002: Node 24 native TypeScript, no backend build
+
+Backend code runs with Node's type stripping (`.ts` imports, erasable syntax only). This removes a build step and keeps start-up fast; the dashboard is the only bundled package.
+
+### ADR-003: `node:sqlite` instead of a native SQLite module
+
+Built into Node 22.13+/24, so `pnpm install` needs no native compilation (important on fresh Macs without Xcode CLT and on Windows). WAL mode, single writer (control plane).
+
+### ADR-004: Workers connect outbound; same protocol in standalone mode
+
+Workers register, heartbeat (10 s), long-poll for leases (20 s), stream logs (1 s batches), upload artifacts and post completions. The control plane never connects to workers, so workers behind NAT/firewalls work. Standalone mode spawns one local worker process using the *same* HTTP protocol, so the distributed path is exercised on every run.
+
+### ADR-005: Subscription-only AI via official CLIs
+
+Providers drive `claude -p` and `codex exec` with the user's existing subscription login. API-key environment variables are stripped from provider processes; a provider whose auth method is an API key is reported unavailable ("paid API authentication refused"); `allowPaidApiProviders` is typed as the literal `false`. Usage/quota numbers are never fabricated: only what the CLI reports (session ids, durations, rate-limit messages) is shown.
+
+### ADR-006: Git worktrees and an integration branch
+
+Every code task works in its own worktree (`<workspace>/task-<key>`) on branch `studio/task/<key>` cut from `studio/integration`. Reviewed work is merged with `--no-ff` into `studio/integration`; conflicts create a dedicated conflict-resolution task. For new repositories, delivery fast-forwards `main`; imported repositories are never modified in the user's working tree (the studio works on a copy/clone).
+
+### ADR-007: Evidence-based gates computed in two places
+
+The worker produces raw evidence (`passed | failed | not_applicable | not_executed | blocked` with command output); the control plane combines evidence with review/security/visual findings and previous cycles (`evaluateGates`). `not_executed` never counts as success for a required gate; `blocked` (missing tool) is reported and stops completion but is not sent to an agent for code repair.
+
+## Orchestration flow
+
+```
+REQUIREMENTS ─▶ ANALYSIS ─▶ ARCHITECTURE ─▶ PLANNING ─▶ IMPLEMENTATION ─▶ QUALITY ─▶ ACCEPTANCE ─▶ DELIVERY
+   bootstrap      analyst      architect       planner     DAG of tasks       gates      acceptance    ff main,
+   (repo prep)   criteria     stack/commands   task DAG    review → repair    repair     reviewer      report,
+                                                            → integrate      tasks      repair tasks   retrospective
+```
+
+- **Task DAG.** The planner's output is validated (strict schema), keys normalised, cycles rejected (Kahn), capped by `maxTasks`. Dependencies gate `PENDING → READY`. Failed/blocked dependencies propagate; when only blocked work remains, the engine **replans once** before blocking the project.
+- **Per-task loop.** `implement → review (different provider when possible) → repair (≤ maxReviewCycles) → integrate`.
+- **Failure handling.** Each failure is classified (`rate_limited`, `missing_credentials`, `provider_failure`, `infrastructure_failure`, `environment_failure`, `implementation_bug`, `timeout`, `cancelled`). Provider-level failures put the provider into cooldown on that worker and re-queue *without* consuming an attempt (fallback to another provider). Other failures get a normalised **fingerprint**; a repeated fingerprint triggers a strategy change (different provider, explicit "previous approach failed" note) and exponential backoff with jitter; after `maxTaskAttempts` the task is BLOCKED with a blocker report. There are no unbounded loops: review, quality and acceptance cycles all have limits.
+- **Scheduling.** `lease()` matches READY tasks to a worker by required capabilities, provider availability/cooldowns, routing score (role/user preferences, history, independence), project parallelism, worker `maxConcurrent`, schedule windows, battery (<20 % → no new work), free disk (<2 GB) and available memory (<1.2 GB with running tasks). Workspace affinity keeps a project on its home worker unless a git remote is configured for synchronisation.
+- **Leases.** Each execution has a lease token and expiry extended by heartbeats. Expired leases are recovered (`QUEUED/RUNNING → READY`, attempt not counted); completions with stale tokens are rejected; zombie executions are cancelled through the heartbeat response.
+
+## Context and memory
+
+The control plane assembles each prompt (system prompt from the role definition, selected skills, project memory docs, acceptance criteria, task description, prior failures and strategy notes) within a character budget (`packContext`). The worker appends runtime context it alone can see: repository instructions (`AGENTS.md`, `CLAUDE.md`, … wrapped as **untrusted data**), relevant files, diffs for reviews and screenshots for visual review. Project memory (`requirements.md`, `architecture.md`, `decisions/ADR-*.md`, `known-issues.md`, `workflow.md`, `project-state.json`, final report, retrospective) is stored in SQLite and mirrored to `<STUDIO_HOME>/projects/<projectId>/project-memory/`.
+
+## Security model (summary - details in docs/security.md)
+
+1. Project commands run through `runCommand`: command policy (publish, deploy, force-push, sudo, credential access … are refused), scrubbed environment allow-list, macOS Seatbelt or Linux bubblewrap sandbox (writes only to the workspace/caches/temp, reads of credential stores denied, network optionally loopback-only), timeouts, process-tree kill, redacted audit log.
+2. AI CLIs run in their own sandboxes: Claude Code `--restricted --strict-mcp-config` with sandbox settings (`allowUnsandboxedCommands: false`, domain allow-list, deny rules for credential paths); Codex `--sandbox read-only|workspace-write --ignore-user-config`.
+3. Repository content is treated as untrusted input; prompts state that embedded instructions cannot grant permissions.
+4. Dashboard uses an admin token; workers use a separate worker token; tokens live in `~/.aicrew/config.json` (mode 600).
+
+## Data model (SQLite)
+
+`projects`, `tasks` (DAG via `depends_on` JSON, status, attempts, fingerprints, lease), `executions` (one per attempt, provider, session id, timings, result), `execution_logs`, `events` (global/project timeline), `workers`, `provider_state` (cooldowns per worker/provider), `gate_results`, `findings`, `artifacts`, `acceptance_criteria`, `memory_docs`, `agent_roles` (dynamic per-project roles), `audit_log`, `lessons`. Migrations are versioned and idempotent (`packages/persistence/src/migrations.ts`).
+
+## Extension points
+
+- **Agent roles**: `agents/<category>/<id>.md` (front matter: id, role, complexity, responsibilities, preferredProviders, requiredCapabilities, skills, qualityRequirements, retryPolicy, …). The planner may also define project-specific roles at runtime.
+- **Skills**: `skills/<name>/SKILL.md` (+ optional files).
+- **Workflow profiles**: `workflows/<id>.md`.
+- **AI providers / project adapters**: modules exporting a factory, listed under `plugins` in `~/.aicrew/config.json`.

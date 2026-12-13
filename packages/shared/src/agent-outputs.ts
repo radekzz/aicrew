@@ -1,0 +1,171 @@
+import { z } from "zod";
+
+/**
+ * Structured outputs produced by agents. Every schema is "strict": all
+ * properties are required and unknown properties are rejected, because the
+ * Codex CLI (OpenAI structured outputs) only accepts strict schemas.
+ * Optional values are expressed as nullable.
+ */
+
+const Str = z.string();
+const StrList = z.array(z.string());
+
+export const FindingOut = z.strictObject({
+  severity: z.enum(["critical", "major", "minor", "info"]),
+  file: z.string().nullable(),
+  line: z.number().int().nullable(),
+  title: Str,
+  description: Str,
+  evidence: Str,
+  suggestion: Str,
+  blocking: z.boolean(),
+});
+
+export const AnalysisOutput = z.strictObject({
+  productSummary: Str,
+  projectType: Str,
+  targetPlatforms: StrList,
+  requirements: z.array(
+    z.strictObject({ id: Str, text: Str, priority: z.enum(["must", "should", "could"]) }),
+  ),
+  acceptanceCriteria: z.array(
+    z.strictObject({
+      id: Str,
+      text: Str,
+      requirementIds: StrList,
+      verification: z.enum(["unit-test", "integration-test", "e2e-test", "visual", "inspection", "manual"]),
+      mandatory: z.boolean(),
+    }),
+  ),
+  assumptions: StrList,
+  openQuestions: z.array(z.strictObject({ question: Str, blocking: z.boolean(), assumedAnswer: Str })),
+  risks: StrList,
+  productSpecificationMarkdown: Str,
+});
+export type AnalysisOutput = z.infer<typeof AnalysisOutput>;
+
+export const ArchitectureOutput = z.strictObject({
+  feasibility: z.strictObject({ feasible: z.boolean(), blockers: StrList, notes: Str }),
+  architectureMarkdown: Str,
+  stack: z.array(z.strictObject({ layer: Str, technology: Str, rationale: Str })),
+  adapter: Str,
+  commands: z.strictObject({
+    install: z.string().nullable(),
+    build: z.string().nullable(),
+    test: z.string().nullable(),
+    lint: z.string().nullable(),
+    e2e: z.string().nullable(),
+    preview: z.string().nullable(),
+    previewUrl: z.string().nullable(),
+  }),
+  decisions: z.array(z.strictObject({ title: Str, context: Str, decision: Str, consequences: Str })),
+  interfaces: z.array(z.strictObject({ name: Str, description: Str })),
+  skills: StrList,
+  requiredCapabilities: StrList,
+  performanceTargets: StrList,
+});
+export type ArchitectureOutput = z.infer<typeof ArchitectureOutput>;
+
+export const PlannedTask = z.strictObject({
+  key: Str,
+  title: Str,
+  description: Str,
+  role: Str,
+  acceptanceCriteria: StrList,
+  dependsOn: StrList,
+  priority: z.number().int(),
+  requiredCapabilities: StrList,
+  complexity: z.enum(["light", "standard", "complex"]),
+  skills: StrList,
+});
+export type PlannedTask = z.infer<typeof PlannedTask>;
+
+export const CustomRole = z.strictObject({
+  id: Str,
+  role: Str,
+  instructions: Str,
+  skills: StrList,
+  requiredCapabilities: StrList,
+});
+
+export const PlanOutput = z.strictObject({
+  tasks: z.array(PlannedTask),
+  customRoles: z.array(CustomRole),
+  cancelTaskKeys: StrList,
+  notes: Str,
+});
+export type PlanOutput = z.infer<typeof PlanOutput>;
+
+export const ReviewOutput = z.strictObject({
+  approve: z.boolean(),
+  summary: Str,
+  findings: z.array(FindingOut),
+});
+export type ReviewOutput = z.infer<typeof ReviewOutput>;
+
+export const ImplementationReport = z.strictObject({
+  summary: Str,
+  filesChanged: StrList,
+  testsAdded: StrList,
+  incomplete: StrList,
+  rootCause: z.string().nullable(),
+  notes: Str,
+});
+export type ImplementationReport = z.infer<typeof ImplementationReport>;
+
+export const AcceptanceOutput = z.strictObject({
+  overall: z.enum(["accepted", "rejected"]),
+  summary: Str,
+  criteria: z.array(
+    z.strictObject({
+      id: Str,
+      status: z.enum(["verified", "failed", "unverified"]),
+      evidence: Str,
+      notes: Str,
+    }),
+  ),
+  repairs: z.array(z.strictObject({ title: Str, description: Str, criteriaIds: StrList })),
+});
+export type AcceptanceOutput = z.infer<typeof AcceptanceOutput>;
+
+export const VisualReviewOutput = z.strictObject({
+  summary: Str,
+  findings: z.array(FindingOut),
+  checked: StrList,
+});
+export type VisualReviewOutput = z.infer<typeof VisualReviewOutput>;
+
+export const RetrospectiveOutput = z.strictObject({
+  successfulStrategies: StrList,
+  repeatedFailures: StrList,
+  usefulSkills: StrList,
+  inefficientWorkflows: StrList,
+  providerObservations: StrList,
+  commonReviewFindings: StrList,
+  decompositionImprovements: StrList,
+  recommendations: StrList,
+});
+export type RetrospectiveOutput = z.infer<typeof RetrospectiveOutput>;
+
+export const OUTPUT_SCHEMAS = {
+  analysis: AnalysisOutput,
+  architecture: ArchitectureOutput,
+  planning: PlanOutput,
+  review: ReviewOutput,
+  "security-review": ReviewOutput,
+  "visual-review": VisualReviewOutput,
+  implement: ImplementationReport,
+  repair: ImplementationReport,
+  conflict: ImplementationReport,
+  docs: ImplementationReport,
+  acceptance: AcceptanceOutput,
+  retrospective: RetrospectiveOutput,
+} as const;
+export type OutputSchemaKey = keyof typeof OUTPUT_SCHEMAS;
+
+/** JSON Schema (draft 2020-12 compatible subset) suitable for both Claude Code and Codex. */
+export function outputJsonSchema(key: OutputSchemaKey): Record<string, unknown> {
+  const schema = z.toJSONSchema(OUTPUT_SCHEMAS[key], { target: "draft-7" }) as Record<string, unknown>;
+  delete schema.$schema;
+  return schema;
+}

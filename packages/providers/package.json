@@ -1,0 +1,17 @@
+{
+  "name": "@aicrew/providers",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aicrew/provider-claude-code": "workspace:*",
+    "@aicrew/provider-codex": "workspace:*",
+    "@aicrew/provider-ollama": "workspace:*",
+    "@aicrew/provider-opencode": "workspace:*",
+    "@aicrew/provider-sdk": "workspace:*",
+    "@aicrew/shared": "workspace:*"
+  }
+}

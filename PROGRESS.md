@@ -1,0 +1,43 @@
+# Progress
+
+Updated after every significant milestone. Dates are local (CET).
+
+## 2026-12-13
+
+### Foundation and environment
+- Environment inspected; provider CLIs probed live (Claude Code 2.1.263, Codex 0.156.1): structured output, sandboxes, restricted mode, auth status. User's global `CLAUDE.md` confirmed not to leak into restricted agent sessions.
+- ADRs written (ARCHITECTURE.md). Monorepo with Node-native TypeScript, `node:sqlite`, Zod v4.
+
+### Core
+- Shared schemas, persistence (15 tables, idempotent migrations), security package (Seatbelt/bwrap sandbox, command policy, env scrubbing, redaction, audit), git manager (worktrees, integration branch, conflict handling, rollback, remote sync).
+- Provider SDK + Claude Code, Codex, Ollama, OpenCode providers; routing with cooldowns, history and reviewer independence.
+- Project SDK + 9 adapters (generic, Node, React, RN/Expo, Python, .NET, Unity, Unreal, Blender).
+- 23 agent roles, 21 skills, 4 workflow profiles - all data-driven (Markdown + YAML).
+- Orchestrator engine (durable state machine, DAG, review/repair/quality/acceptance cycles, fingerprints, backoff, strategy change, replanning, blocker reports, retrospectives with reviewable lessons).
+- Agent runtime (worker side): context assembly with untrusted wrapping, quality evidence (install/build/typecheck/lint/tests/e2e/audit/docs), visual verification with Playwright (3 viewports, console/network errors, a11y basics, overflow, timings).
+- Control plane (REST + WebSocket + worker protocol + static dashboard), worker runtime (capabilities, resources incl. battery/disk/memory, long-poll leases, durable pending completions), CLI (`setup`, `doctor`, `start`, `server`, `worker`, `project`), `pnpm dev`.
+
+### Verification
+- `pnpm test`: unit (adapters, core, sandbox profiles), integration (recovery/scheduling - Scenarios E/F; security - Scenario I), e2e (full pipeline with scripted providers - Scenarios D/F/G). See testing.md.
+- Defects found by the tests and fixed:
+  - Seatbelt profile re-opened internet access through a `(local ip "localhost:*")` rule (security).
+  - Invalid agent output (e.g. cyclic plan) was classified as a provider outage, causing cooldown instead of a counted attempt.
+  - pytest summary parsing order; Node 24 `node --test <dir>` behaviour; Playwright headless-shell revision detection; macOS free-memory under-reporting (now `vm_stat`).
+  - Long-poll lease returned after 0.5 s because `req.raw.destroyed` is always true after a POST body is read (found in the first real run; now watches the response `close` event).
+  - Retry-after parsing ignored plural units ("in 2 hours").
+- Adapter smoke tests against real toolchains: Python, .NET, Blender passed; Unity editor discovery OK; Unreal not installed.
+- Control plane idle footprint measured: 134 MB RSS, ~0.5 % CPU (see docs/performance.md).
+
+### Hardening round (independent review, 6 iterations, final verdict: approve)
+- Workflow progression can no longer stall: blocked planning/acceptance/delivery tasks block the project; resume from QUALITY/ACCEPTANCE/DELIVERY goes through REPAIR with fresh budgets; review rounds and delivery keys are never reused.
+- Security: Claude agents get `sandbox.filesystem.denyRead` for secrets outside the workspace (verified with a real session: ~/.aws, ~/.ssh and studio config unreadable); Codex agent commands run without network; git worktree integrity checks (fsmonitor/filter planting rejected); `gh release/repo/pr merge/secret` blocked; artifact route hardened; OpenCode is opt-in.
+- Orphan cleanup: every agent/check process carries `AICREW_PROC_TAG` and is reaped on finish/stop (dev servers left by agents are killed).
+- Workflow profiles (`workflows/*.md`: standard, prototype, thorough, game) in CLI and dashboard wizard.
+- Fixes: `.env` loading, natural sort of acceptance criteria, Fastify request-log deprecation, `pnpm typecheck`/`build` without global pnpm.
+- Evidence: `pnpm typecheck` exit 0, `pnpm build` OK, `pnpm test` 84/84, clean `pnpm run setup` + `doctor` on an empty STUDIO_HOME.
+
+### Real autonomous runs
+- Scenario A started with real providers (Claude Code + Codex). Results: docs/acceptance-report.md.
+
+## Remaining / next
+See KNOWN_ISSUES.md for unverified and blocked items.

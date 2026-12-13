@@ -1,0 +1,20 @@
+{
+  "name": "@aicrew/agent-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aicrew/shared": "workspace:*",
+    "@aicrew/provider-sdk": "workspace:*",
+    "@aicrew/project-sdk": "workspace:*",
+    "@aicrew/git-manager": "workspace:*",
+    "@aicrew/security": "workspace:*",
+    "@aicrew/providers": "workspace:*",
+    "@aicrew/adapters": "workspace:*",
+    "playwright-core": "^1.58.0",
+    "@aicrew/orchestrator": "workspace:*"
+  }
+}

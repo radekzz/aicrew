@@ -1,0 +1,1608 @@
+import {
+  AcceptanceOutput,
+  AnalysisOutput,
+  ArchitectureOutput,
+  backoffMs,
+  failureFingerprint,
+  IGNORABLE_DIR_ENTRIES,
+  isInsidePath,
+  ImplementationReport,
+  newId,
+  newToken,
+  NewProjectInput,
+  outputJsonSchema,
+  PlanOutput,
+  ProjectSettings,
+  RetrospectiveOutput,
+  resolveFolderInput,
+  ReviewOutput,
+  slugify,
+  truncateMiddle,
+  VisualReviewOutput,
+  type AgentDefinition,
+  type ExecutionCompletion,
+  type GateResult,
+  type Heartbeat,
+  type LeasedTask,
+  type OutputSchemaKey,
+  type Phase,
+  type TaskStatus,
+  type TaskType,
+  type WorkerRegistration,
+} from "@aicrew/shared";
+import type { Execution, Project, Store, Task, Worker } from "@aicrew/persistence";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { selectSkills } from "@aicrew/skills-engine";
+import type { Catalog } from "./catalog.ts";
+import { ProjectMemory } from "./memory.ts";
+import { routeProvider, routingContext } from "./routing.ts";
+import { systemPrompt, taskPrompt } from "./prompts.ts";
+import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
+import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
+
+const CODE_TYPES: TaskType[] = ["implement", "repair", "conflict", "docs"];
+const WORK_TYPES: TaskType[] = ["implement", "repair", "conflict", "docs", "review", "integrate"];
+const ACTIVE: TaskStatus[] = ["READY", "QUEUED", "RUNNING", "RETRYING"];
+const TERMINAL: TaskStatus[] = ["COMPLETED", "CANCELLED", "BLOCKED"];
+const PROVIDER_FAILURES = new Set(["rate_limited", "provider_failure", "infrastructure_failure"]);
+const KNOWN_ADAPTERS = ["generic", "nodejs", "react", "react-native", "python", "dotnet", "unity", "unreal", "blender"];
+
+const DEFAULT_ROLE: Partial<Record<TaskType, string>> = {
+  analysis: "business-analyst",
+  architecture: "software-architect",
+  planning: "project-planner",
+  review: "code-reviewer",
+  "security-review": "security-engineer",
+  "visual-review": "visual-qa",
+  acceptance: "acceptance-reviewer",
+  retrospective: "documentation-engineer",
+  conflict: "integration-manager",
+  docs: "documentation-engineer",
+};
+
+export interface OrchestratorOptions {
+  store: Store;
+  catalog: Catalog;
+  dataDir: string;
+  leaseTtlMs?: number;
+  workerOfflineMs?: number;
+  /** Root folder for new projects (each gets <root>/<slug>); read on every create so it can change at runtime. */
+  projectsDir?: () => string | null;
+  /** Studio-internal folders (home, workspaces) a project folder must never overlap. */
+  reservedDirs?: string[];
+  /** Names of the MCP servers currently connected (enabled) in the studio registry. */
+  connectedMcp?: () => string[];
+  log?: (level: "info" | "warn" | "error", msg: string, data?: unknown) => void;
+}
+
+export class Orchestrator {
+  readonly store: Store;
+  readonly catalog: Catalog;
+  readonly memory: ProjectMemory;
+  readonly leaseTtlMs: number;
+  private workerOfflineMs: number;
+  private projectsDir: () => string | null;
+  private reservedDirs: string[];
+  private connectedMcp: () => string[];
+  private log: NonNullable<OrchestratorOptions["log"]>;
+  /** executionId -> reason; delivered to workers via heartbeat responses. */
+  private cancelRequests = new Map<string, string>();
+  private waitingNotified = new Map<string, number>();
+
+  constructor(opts: OrchestratorOptions) {
+    this.store = opts.store;
+    this.catalog = opts.catalog;
+    this.memory = new ProjectMemory(opts.store, opts.dataDir);
+    this.leaseTtlMs = opts.leaseTtlMs ?? 90_000;
+    this.workerOfflineMs = opts.workerOfflineMs ?? 45_000;
+    this.projectsDir = opts.projectsDir ?? (() => null);
+    this.reservedDirs = (opts.reservedDirs ?? []).filter(Boolean).map((d) => resolve(d));
+    this.connectedMcp = opts.connectedMcp ?? (() => []);
+    this.log = opts.log ?? (() => {});
+  }
+
+  // =========================================================================
+  // Project lifecycle
+  // =========================================================================
+
+  createProject(raw: unknown): Project {
+    const input = NewProjectInput.parse(raw);
+    const workflowId = input.workflow ?? (this.catalog.workflows.has("standard") ? "standard" : null);
+    const workflow = workflowId ? this.catalog.workflows.get(workflowId) : null;
+    if (workflowId && !workflow) throw Object.assign(new Error(`unknown workflow profile: ${workflowId}`), { statusCode: 400 });
+    // Workflow defaults < user settings (autonomy limits merged field by field).
+    const wf = (workflow?.settings ?? {}) as Record<string, unknown>;
+    const user = (input.settings ?? {}) as Record<string, unknown>;
+    const settings = ProjectSettings.parse({
+      ...wf,
+      ...user,
+      autonomy: { ...((wf.autonomy as object) ?? {}), ...((user.autonomy as object) ?? {}) },
+    });
+    const id = newId("prj");
+    const origin = input.localPath ? "imported" : input.repositoryUrl ? "cloned" : "new";
+    const slug = slugify(input.name);
+    const targetDir = origin === "new" ? this.newProjectDirectory(input.directory, slug || id.slice(4)) : null;
+    const project = this.store.createProject({
+      id,
+      name: input.name,
+      slug,
+      assignment: input.assignment,
+      description: input.assignment.split("\n")[0].slice(0, 240),
+      status: "draft",
+      phase: "REQUIREMENTS",
+      settings,
+      repoOrigin: origin,
+      sourcePath: input.localPath ?? targetDir,
+      repositoryUrl: input.repositoryUrl ?? null,
+      repoPath: null,
+      homeWorkerId: settings.homeWorkerId ?? null,
+      adapter: settings.adapter ?? null,
+      commands: settings.commands as Record<string, string | null>,
+      counters: {},
+      blocker: null,
+    });
+    this.memory.put(id, "requirements.md", `# Original assignment\n\n${input.assignment}\n`);
+    for (const ref of input.references) {
+      const safe = ref.name.replace(/[^A-Za-z0-9._-]/g, "_");
+      this.memory.put(id, `references/${safe}`, ref.encoding === "base64" ? `[binary ${ref.mimeType ?? "file"} ${ref.content.length} base64 chars]` : ref.content);
+      if (ref.encoding === "base64") this.store.putDoc(id, `references-bin/${safe}`, ref.content);
+    }
+    this.memory.put(id, "known-issues.md", "# Known issues\n\n_None recorded yet._\n");
+    if (workflow) this.memory.put(id, "workflow.md", `# Workflow profile: ${workflow.name}\n\n${workflow.description}\n\n${workflow.body}\n`);
+    this.store.addEvent({ projectId: id, type: "project.created", message: `Project "${input.name}" created (${origin} repository${targetDir ? ` in ${targetDir}` : ""})` });
+    if (input.autoStart) this.startProject(id);
+    return this.store.getProject(id)!;
+  }
+
+  /** Connected MCP servers this project's agents get: all connected ones unless the project narrowed the list. */
+  private mcpFor(p: Project): string[] {
+    let connected: string[] = [];
+    try {
+      connected = this.connectedMcp();
+    } catch (e) {
+      this.log("warn", "cannot read the MCP registry", String(e));
+    }
+    const wanted = p.settings.mcpServers;
+    return wanted ? connected.filter((n) => wanted.includes(n)) : connected;
+  }
+
+  /** The projects root and every other project's folders: hidden from this project's agents and commands. */
+  private protectedPathsFor(projectId: string): string[] {
+    const out = new Set<string>();
+    const root = this.projectsDir();
+    if (root) out.add(root);
+    for (const o of this.store.listProjects()) {
+      if (o.id === projectId) continue;
+      for (const path of [o.sourcePath, o.repoPath]) if (path && isAbsolute(path)) out.add(path);
+    }
+    return [...out];
+  }
+
+  /**
+   * Folder for a new project's repository: an explicit absolute `directory`, or <projectsDir>/<slug>
+   * (suffixed -2, -3... when taken). Null keeps the legacy layout inside the worker's workspace.
+   */
+  private newProjectDirectory(directory: string | undefined, slug: string): string | null {
+    const bad = (msg: string) => Object.assign(new Error(msg), { statusCode: 400 });
+    const claimed = this.store
+      .listProjects()
+      .filter((p) => p.status !== "cancelled")
+      .flatMap((p) => [p.sourcePath, p.repoPath])
+      .filter((x): x is string => Boolean(x && isAbsolute(x)))
+      .map((x) => resolve(x));
+    const empty = (dir: string) => readdirSync(dir).filter((n) => !IGNORABLE_DIR_ENTRIES.has(n)).length === 0;
+    const usable = (dir: string) => !claimed.includes(dir) && (!existsSync(dir) || (statSync(dir).isDirectory() && empty(dir)));
+    if (directory?.trim()) {
+      const dir = resolveFolderInput(directory);
+      for (const r of this.reservedDirs) if (isInsidePath(dir, r) || isInsidePath(r, dir)) throw bad(`directory must not be inside or contain the studio folder ${r}`);
+      for (const c of claimed) if (isInsidePath(dir, c) || isInsidePath(c, dir)) throw bad(`directory overlaps the folder of another project (${c})`);
+      if (!usable(dir)) throw bad(`directory ${dir} already exists and is not empty; import it as an existing codebase instead`);
+      return dir;
+    }
+    const root = this.projectsDir();
+    if (!root) return null;
+    for (let n = 1; n < 1000; n++) {
+      const dir = join(root, n === 1 ? slug : `${slug}-${n}`);
+      if (usable(dir)) return dir;
+    }
+    throw bad(`no free folder for "${slug}" in ${root}`);
+  }
+
+  startProject(id: string): Project {
+    const p = this.mustProject(id);
+    if (p.status !== "draft") return p;
+    this.store.tx(() => {
+      this.store.updateProject(id, { status: "running", phase: "REQUIREMENTS" });
+      const boot = this.addTask(p, { key: "bootstrap", type: "bootstrap", title: "Prepare repository and workspace", priority: 100 });
+      this.addTask(p, {
+        key: "analysis",
+        type: "analysis",
+        title: "Requirements analysis and product discovery",
+        description: "Turn the assignment into requirements, acceptance criteria and a product specification.",
+        dependencies: [boot.key],
+        priority: 90,
+        complexity: "complex",
+      });
+    });
+    this.store.addEvent({ projectId: id, type: "project.started", level: "success", message: "Autonomous execution started" });
+    this.advance(id);
+    return this.store.getProject(id)!;
+  }
+
+  pauseProject(id: string): Project {
+    const p = this.mustProject(id);
+    if (p.status !== "running") return p;
+    this.store.addEvent({ projectId: id, type: "project.paused", level: "warn", message: "Paused: no new tasks will start; running executions finish normally" });
+    return this.store.updateProject(id, { status: "paused" });
+  }
+
+  resumeProject(id: string): Project {
+    const p = this.mustProject(id);
+    if (p.status === "paused") {
+      this.store.updateProject(id, { status: "running" });
+      this.store.addEvent({ projectId: id, type: "project.resumed", message: "Resumed" });
+    } else if (p.status === "blocked") {
+      // Retry after a blocker was addressed. Cycle numbers keep increasing (task keys
+      // stay unique); the budgets restart from the current cycle via base offsets.
+      const counters = {
+        ...p.counters,
+        qualityBase: p.counters.qualityCycles ?? 0,
+        acceptanceBase: p.counters.acceptanceCycles ?? 0,
+        fingerprints: {},
+      };
+      // Verification phases are re-entered through REPAIR: once the re-queued work is
+      // done, advance() starts a fresh quality cycle (and acceptance after it).
+      const phase = ["QUALITY", "ACCEPTANCE", "DELIVERY"].includes(p.phase) ? "REPAIR" : p.phase;
+      this.store.updateProject(id, { status: "running", blocker: null, phase, counters });
+      const VERIFY: TaskType[] = ["quality", "security-review", "visual-review", "acceptance", "deliver", "retrospective"];
+      for (const t of this.store.listTasks(id)) {
+        if (t.status !== "BLOCKED") continue;
+        if (phase === "REPAIR" && VERIFY.includes(t.type)) {
+          // Superseded by the fresh verification cycle started after the repairs.
+          this.store.updateTask(t.id, { status: "CANCELLED", blockedReason: `superseded on resume: ${t.blockedReason ?? ""}` });
+          continue;
+        }
+        this.store.updateTask(t.id, { status: "READY", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
+      }
+      this.store.addEvent({ projectId: id, type: "project.retried", level: "decision", message: "Project resumed from blocked state; blocked tasks re-queued with fresh budgets" });
+    }
+    this.advance(id);
+    return this.store.getProject(id)!;
+  }
+
+  cancelProject(id: string): Project {
+    this.mustProject(id);
+    this.store.tx(() => {
+      for (const t of this.store.listTasks(id)) {
+        if (TERMINAL.includes(t.status)) continue;
+        if (t.leaseExecutionId) this.cancelRequests.set(t.leaseExecutionId, "project cancelled");
+        this.store.updateTask(t.id, { status: "CANCELLED", leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+      }
+      this.store.updateProject(id, { status: "cancelled" });
+    });
+    this.store.addEvent({ projectId: id, type: "project.cancelled", level: "warn", message: "Project cancelled; running executions are being stopped" });
+    return this.store.getProject(id)!;
+  }
+
+  replanProject(id: string, reason: string): Task {
+    const p = this.mustProject(id);
+    const n = (p.counters.replans ?? 0) + 1;
+    this.store.updateProject(id, { counters: { ...p.counters, replans: n }, phase: "PLANNING", status: p.status === "blocked" ? "running" : p.status, blocker: null });
+    const t = this.addTask(p, {
+      key: `replan-${n}`,
+      type: "planning",
+      title: `Replan (#${n})`,
+      description: `Revise the remaining plan. Reason: ${reason}`,
+      priority: 95,
+      complexity: "complex",
+      role: "orchestrator",
+      input: { replan: true, reason },
+    });
+    this.store.addEvent({ projectId: id, type: "project.replan", level: "decision", message: `Replanning: ${reason}` });
+    this.advance(id);
+    return t;
+  }
+
+  retryTask(taskId: string): Task {
+    const t = this.mustTask(taskId);
+    if (!["BLOCKED", "FAILED", "CANCELLED"].includes(t.status)) return t;
+    const p = this.mustProject(t.projectId);
+    if (p.status === "blocked" || p.status === "cancelled") this.store.updateProject(p.id, { status: "running", blocker: null });
+    const updated = this.store.updateTask(taskId, { status: "PENDING", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
+    this.store.addEvent({ projectId: t.projectId, taskId, type: "task.retry", message: `Manual retry of ${t.key}` });
+    this.advance(t.projectId);
+    return updated;
+  }
+
+  cancelTask(taskId: string): Task {
+    const t = this.mustTask(taskId);
+    if (TERMINAL.includes(t.status)) return t;
+    if (t.leaseExecutionId) this.cancelRequests.set(t.leaseExecutionId, "task cancelled");
+    const u = this.store.updateTask(taskId, { status: "CANCELLED", leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null });
+    this.store.addEvent({ projectId: t.projectId, taskId, type: "task.cancelled", level: "warn", message: `Task ${t.key} cancelled` });
+    this.advance(t.projectId);
+    return u;
+  }
+
+  updateSettings(id: string, patch: Record<string, unknown>): Project {
+    const p = this.mustProject(id);
+    const settings = ProjectSettings.parse({ ...p.settings, ...patch, autonomy: { ...p.settings.autonomy, ...((patch.autonomy as object) ?? {}) } });
+    this.store.addEvent({ projectId: id, type: "project.settings", message: "Project settings changed", data: patch });
+    return this.store.updateProject(id, { settings });
+  }
+
+  // =========================================================================
+  // Worker protocol
+  // =========================================================================
+
+  registerWorker(reg: WorkerRegistration): Worker {
+    const existing = this.store.getWorker(reg.workerId);
+    const w = this.store.upsertWorker({
+      id: reg.workerId,
+      name: reg.name ?? reg.workerId,
+      platform: reg.platform,
+      architecture: reg.architecture,
+      memoryGb: reg.memoryGB,
+      capabilities: reg.capabilities,
+      providers: reg.providers,
+      maxConcurrent: existing?.configuredMax ?? reg.maxConcurrentAgents,
+      workspacesDir: reg.workspacesDir,
+      priority: reg.priority,
+      schedule: reg.schedule,
+      status: "online",
+      draining: false,
+      resources: reg.resources ?? null,
+      version: reg.version ?? null,
+      lastHeartbeat: Date.now(),
+    });
+    // Providers that report available again lose their auth cooldown.
+    for (const ps of reg.providers) if (ps.available) this.store.setProviderCooldown(reg.workerId, ps.id, 0, "", "");
+    this.store.addEvent({ type: existing ? "worker.reconnected" : "worker.registered", message: `Worker ${reg.workerId} ${existing ? "reconnected" : "registered"} (${reg.platform}/${reg.architecture}, ${reg.capabilities.length} capabilities)` });
+    return w;
+  }
+
+  setWorkerLimit(workerId: string, maxConcurrent: number): Worker {
+    this.store.db.prepare("UPDATE workers SET configured_max = ?, max_concurrent = ? WHERE id = ?").run(maxConcurrent, maxConcurrent, workerId);
+    return this.store.getWorker(workerId)!;
+  }
+
+  heartbeat(hb: Heartbeat): { cancel: string[]; known: boolean } {
+    const w = this.store.getWorker(hb.workerId);
+    if (!w) return { cancel: [], known: false };
+    const now = Date.now();
+    this.store.updateWorker(hb.workerId, {
+      resources: hb.resources,
+      lastHeartbeat: now,
+      status: hb.draining ? "draining" : "online",
+      draining: hb.draining,
+      ...(hb.providers ? { providers: hb.providers } : {}),
+    });
+    const cancel: string[] = [];
+    for (const execId of hb.runningExecutions) {
+      const ex = this.store.getExecution(execId);
+      const task = ex ? this.store.getTask(ex.taskId) : undefined;
+      if (!ex || !task || task.leaseExecutionId !== execId || ex.status !== "running") {
+        cancel.push(execId); // zombie or superseded execution
+        continue;
+      }
+      if (this.cancelRequests.has(execId)) {
+        cancel.push(execId);
+        continue;
+      }
+      this.store.db.prepare("UPDATE tasks SET lease_expires_at = ?, status = CASE WHEN status = 'QUEUED' THEN 'RUNNING' ELSE status END, updated_at = ? WHERE id = ?").run(now + this.leaseTtlMs, now, task.id);
+    }
+    return { cancel, known: true };
+  }
+
+  /** Leases up to `slots` tasks compatible with the worker. Atomic per task (CAS on status). */
+  lease(workerId: string, slots: number): LeasedTask[] {
+    const worker = this.store.getWorker(workerId);
+    if (!worker || worker.draining || slots <= 0) return [];
+    const now = Date.now();
+    if (!withinSchedule(worker, new Date(now))) return [];
+    const res = worker.resources;
+    if (res) {
+      if (res.onBattery && (res.batteryPercent ?? 100) < 20) return [];
+      if (res.diskFreeGB !== undefined && res.diskFreeGB < 2) {
+        this.notifyOnce(`disk:${workerId}`, () => this.store.addEvent({ type: "worker.resources", level: "warn", message: `Worker ${workerId} has only ${res.diskFreeGB?.toFixed(1)} GB free disk; not scheduling new tasks` }));
+        return [];
+      }
+    }
+    const running = this.store.listLeasedTasks().filter((t) => t.leaseWorkerId === workerId).length;
+    let free = Math.min(slots, worker.maxConcurrent - running);
+    if (res && res.memoryFreeMB < 1200 && running > 0) free = 0; // memory pressure on small machines
+    if (free <= 0) return [];
+
+    const out: LeasedTask[] = [];
+    const candidates = this.store.listTasksByStatus(["READY", "RETRYING"]).filter((t) => t.notBefore <= now);
+    const projects = new Map<string, Project>();
+    const activeByProject = new Map<string, number>();
+    for (const t of this.store.listLeasedTasks()) activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
+    const rctx = routingContext(this.store);
+
+    for (const task of candidates) {
+      if (out.length >= free) break;
+      let p = projects.get(task.projectId);
+      if (!p) {
+        p = this.store.getProject(task.projectId);
+        if (!p) continue;
+        projects.set(p.id, p);
+      }
+      if (p.status !== "running") continue;
+      if ((activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) continue;
+      // Workspace affinity: the repo lives on the home worker unless a git remote is configured for sync.
+      if (task.type !== "bootstrap" && p.homeWorkerId && p.homeWorkerId !== workerId && !p.settings.gitRemote) continue;
+      if (task.type === "bootstrap" && p.settings.homeWorkerId && p.settings.homeWorkerId !== workerId) continue;
+      if (["integrate", "quality", "deliver", "preview"].includes(task.type) && p.homeWorkerId && p.homeWorkerId !== workerId) continue;
+      const excluded = (task.input.excludeWorkers as string[] | undefined) ?? [];
+      if (excluded.includes(workerId)) continue;
+      const missing = task.requiredCaps.filter((c) => !worker.capabilities.includes(c));
+      if (missing.length) {
+        this.notifyOnce(`caps:${task.id}:${workerId}`, () =>
+          this.store.addEvent({ projectId: p!.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key} needs capabilities [${missing.join(", ")}] not offered by ${workerId}` }),
+        );
+        continue;
+      }
+
+      let agent: LeasedTask["agent"] = null;
+      let provider: string | null = null;
+      let model: string | null = null;
+      let role: AgentDefinition | null = null;
+      if (isAgentType(task.type)) {
+        role = this.catalog.role(this.store, p.id, task.role ?? DEFAULT_ROLE[task.type] ?? "backend-developer");
+        const mode = CODE_TYPES.includes(task.type) ? "code" : "structured";
+        const avoid = (task.input.implementerProvider as string | undefined) ?? (task.input.avoidProvider as string | undefined) ?? null;
+        const mcpServers = this.mcpFor(p);
+        const route = routeProvider({
+          task,
+          role,
+          mode,
+          worker,
+          preferences: p.settings.providerPreferences,
+          disabled: p.settings.disabledProviders,
+          modelOverrides: p.settings.modelOverrides,
+          needsVision: task.type === "visual-review",
+          needsMcp: mcpServers.length > 0,
+          avoidProvider: avoid,
+          ...rctx,
+        });
+        if (!route) {
+          this.notifyOnce(`route:${task.id}:${workerId}`, () =>
+            this.store.addEvent({ projectId: p!.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key}: no authorised AI provider currently available on ${workerId}; waiting (paid APIs are never enabled automatically)` }),
+          );
+          continue;
+        }
+        provider = route.provider;
+        model = route.model;
+        const skills = selectSkills(this.catalog.skills, {
+          context: [p.assignment, p.adapter ?? "", this.memory.get(p.id, "architecture.md") ?? "", task.title, task.description].join("\n").slice(0, 40_000),
+          adapter: p.adapter,
+          role: role.id,
+          requested: [...task.skills, ...role.skills, ...((safeArr(this.memory.get(p.id, "skills.json"))) as string[])],
+          limit: 5,
+        });
+        const resume = task.input.resume as { provider?: string; sessionId?: string } | undefined;
+        agent = {
+          provider,
+          model,
+          mode,
+          systemPrompt: systemPrompt(role, skills, mode),
+          prompt: taskPrompt(this.promptInputs(p, task)),
+          outputSchema: outputJsonSchema(schemaKey(task.type)),
+          timeoutMs: (role.resourceLimits.timeoutMinutes ?? p.settings.autonomy.agentTimeoutMinutes) * 60_000,
+          allowNetwork: p.settings.autonomy.allowNetworkForAgents,
+          resumeSessionId: resume?.provider === provider ? (resume.sessionId ?? null) : null,
+          mcpServers,
+        };
+        this.store.addEvent({
+          projectId: p.id,
+          taskId: task.id,
+          type: "routing.decision",
+          level: "decision",
+          message: `${task.key} → ${role.role} via ${provider}${model ? ` (${model})` : ""} on ${workerId}: ${route.reasons.join(", ") || "only option"}`,
+          data: { skills: skills.map((s) => s.name) },
+        });
+      }
+
+      const executionId = newId("exe");
+      const leaseToken = newToken(18);
+      const expires = now + this.leaseTtlMs;
+      const attempt = task.attempts + 1;
+      const ok = this.store.transitionTask(task.id, ["READY", "RETRYING"], {
+        status: "QUEUED",
+        leaseWorkerId: workerId,
+        leaseExecutionId: executionId,
+        leaseToken,
+        leaseExpiresAt: expires,
+        attempts: attempt,
+        startedAt: task.startedAt ?? now,
+        lastProvider: provider,
+      });
+      if (!ok) continue; // somebody else leased it
+      this.store.createExecution({
+        id: executionId,
+        taskId: task.id,
+        projectId: p.id,
+        workerId,
+        provider,
+        model,
+        role: role?.id ?? null,
+        taskType: task.type,
+        attempt,
+        status: "running",
+        queuedAt: task.updatedAt,
+        startedAt: now,
+      });
+      if (task.type === "bootstrap" && !p.homeWorkerId) {
+        p = this.store.updateProject(p.id, { homeWorkerId: workerId });
+        projects.set(p.id, p);
+      }
+      activeByProject.set(p.id, (activeByProject.get(p.id) ?? 0) + 1);
+      const fresh = this.store.getTask(task.id)!;
+      out.push({
+        executionId,
+        leaseToken,
+        leaseExpiresAt: expires,
+        task: {
+          id: fresh.id,
+          key: fresh.key,
+          type: fresh.type,
+          title: fresh.title,
+          description: fresh.description,
+          role: role?.id ?? fresh.role,
+          attempt,
+          branch: fresh.branch,
+          baseBranch: fresh.baseBranch,
+          input: { ...fresh.input, worktreeKey: fresh.input.worktreeKey ?? fresh.key, cycle: fresh.cycle },
+        },
+        project: {
+          id: p.id,
+          name: p.name,
+          repoPath: p.repoPath,
+          repoOrigin: p.repoOrigin,
+          sourcePath: p.sourcePath,
+          repositoryUrl: p.repositoryUrl,
+          gitRemote: p.settings.gitRemote ?? null,
+          integrationBranch: "studio/integration",
+          adapter: p.adapter,
+          commands: p.commands as never,
+          autonomy: p.settings.autonomy,
+        },
+        protectedPaths: this.protectedPathsFor(p.id),
+        agent,
+      });
+      this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.leased", message: `${task.key} (attempt ${attempt}) leased to ${workerId}` });
+    }
+    return out;
+  }
+
+  appendLogs(executionId: string, leaseToken: string, entries: Array<{ ts: number; stream: string; text: string }>): boolean {
+    const ex = this.store.getExecution(executionId);
+    if (!ex) return false;
+    const task = this.store.getTask(ex.taskId);
+    if (!task || task.leaseToken !== leaseToken) return false;
+    this.store.appendLogs(executionId, entries);
+    return true;
+  }
+
+  /** Processes an execution result. Idempotent: duplicates and stale leases are ignored. */
+  complete(executionId: string, c: ExecutionCompletion): { accepted: boolean; reason?: string } {
+    const ex = this.store.getExecution(executionId);
+    if (!ex) return { accepted: false, reason: "unknown execution" };
+    if (ex.status !== "running") return { accepted: true, reason: "duplicate completion ignored" };
+    const task = this.store.getTask(ex.taskId);
+    if (!task || task.leaseExecutionId !== executionId || task.leaseToken !== c.leaseToken) {
+      this.store.updateExecution(executionId, { status: "lost", endedAt: Date.now(), error: "stale lease (task was re-assigned)" });
+      return { accepted: false, reason: "stale lease" };
+    }
+    const now = Date.now();
+    const fingerprint = c.status === "failed" ? failureFingerprint(c.failureClass ?? "unknown", c.error ?? "") : null;
+    this.store.tx(() => {
+      this.store.updateExecution(executionId, {
+        status: c.status,
+        failureClass: c.failureClass,
+        fingerprint,
+        error: c.error ? truncateMiddle(c.error, 20_000) : null,
+        summary: c.summary ? truncateMiddle(c.summary, 5000) : null,
+        sessionId: c.sessionId,
+        usage: c.usage as Record<string, number> | null,
+        endedAt: now,
+        durationMs: now - ex.startedAt,
+        provider: c.provider ?? ex.provider,
+      });
+      for (const cmd of c.commands) {
+        this.store.audit({ workerId: ex.workerId, projectId: ex.projectId, executionId, actor: `worker:${ex.workerId}`, action: cmd.sandboxed ? "command(sandboxed)" : "command", detail: `${cmd.command} (cwd ${cmd.cwd})`, outcome: `exit ${cmd.exitCode} in ${cmd.durationMs}ms` });
+      }
+      for (const a of c.artifacts) {
+        this.store.addArtifact({ projectId: ex.projectId, taskId: task.id, executionId, workerId: ex.workerId, kind: a.kind, name: a.name, workerPath: a.workerPath, storedPath: (a.meta?.storedPath as string) ?? null, sizeBytes: a.sizeBytes ?? null, mimeType: a.mimeType ?? null, meta: a.meta ?? null });
+      }
+      this.store.updateTask(task.id, { leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+    });
+    this.cancelRequests.delete(executionId);
+
+    const fresh = this.store.getTask(task.id)!;
+    try {
+      if (fresh.status === "CANCELLED") {
+        /* user cancelled while running: keep cancelled */
+      } else if (c.status === "cancelled") {
+        this.store.updateTask(task.id, { status: "READY", attempts: Math.max(0, fresh.attempts - 1) });
+      } else if (c.status === "failed") {
+        this.handleFailure(fresh, this.store.getExecution(executionId)!, c);
+      } else {
+        this.handleSuccess(fresh, this.store.getExecution(executionId)!, c);
+      }
+    } catch (e) {
+      // A malformed agent output must not crash the engine: treat as a task failure.
+      this.log("error", `completion handler failed for ${task.key}`, e);
+      this.handleFailure(this.store.getTask(task.id)!, this.store.getExecution(executionId)!, {
+        ...c,
+        status: "failed",
+        // The agent answered but its output was unusable: counts as an attempt (not a provider outage).
+        failureClass: "implementation_bug",
+        error: `Invalid result: ${(e as Error).message}`,
+      });
+    }
+    this.advance(task.projectId);
+    this.memory.snapshot(task.projectId);
+    return { accepted: true };
+  }
+
+  // =========================================================================
+  // Periodic maintenance (lease expiry, worker liveness, readiness, deadlocks)
+  // =========================================================================
+
+  tick(): void {
+    const now = Date.now();
+    for (const w of this.store.listWorkers()) {
+      if (w.status !== "offline" && now - w.lastHeartbeat > this.workerOfflineMs) {
+        this.store.updateWorker(w.id, { status: "offline" });
+        this.store.addEvent({ type: "worker.offline", level: "warn", message: `Worker ${w.id} missed heartbeats; marked offline` });
+      }
+    }
+    for (const t of this.store.listLeasedTasks()) {
+      if (t.leaseExpiresAt && t.leaseExpiresAt < now) this.recoverLostLease(t, "lease expired (worker disconnected or crashed)");
+    }
+    for (const p of this.store.listProjects()) if (p.status === "running") this.advance(p.id);
+  }
+
+  /** Called once at startup: everything in flight is re-validated through lease expiry. */
+  recover(): { requeued: number } {
+    let requeued = 0;
+    const now = Date.now();
+    for (const t of this.store.listLeasedTasks()) {
+      // Give connected workers one TTL to re-confirm their executions via heartbeat.
+      if (!t.leaseExpiresAt || t.leaseExpiresAt < now) {
+        this.recoverLostLease(t, "studio restarted while the task was running");
+        requeued++;
+      }
+    }
+    this.store.addEvent({ type: "studio.recovered", message: `Studio started; ${requeued} interrupted task(s) re-queued, state restored from database` });
+    return { requeued };
+  }
+
+  private recoverLostLease(t: Task, reason: string): void {
+    if (t.leaseExecutionId) {
+      const ex = this.store.getExecution(t.leaseExecutionId);
+      if (ex && ex.status === "running") this.store.updateExecution(ex.id, { status: "lost", endedAt: Date.now(), failureClass: "infrastructure_failure", error: reason });
+    }
+    const interruptions = t.infraInterruptions + 1;
+    if (interruptions > 5) {
+      this.blockTask(t, `Interrupted ${interruptions} times by worker/infrastructure failures (${reason})`);
+      return;
+    }
+    this.store.updateTask(t.id, {
+      status: "READY",
+      attempts: Math.max(0, t.attempts - 1),
+      infraInterruptions: interruptions,
+      leaseExecutionId: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      leaseWorkerId: null,
+    });
+    this.store.addEvent({ projectId: t.projectId, taskId: t.id, type: "recovery.requeued", level: "warn", message: `${t.key}: ${reason}; re-queued without losing completed work` });
+  }
+
+  // =========================================================================
+  // Workflow advancement
+  // =========================================================================
+
+  advance(projectId: string): void {
+    const p = this.store.getProject(projectId);
+    if (!p || p.status !== "running") return;
+    const tasks = this.store.listTasks(projectId);
+    const byKey = new Map(tasks.map((t) => [t.key, t]));
+
+    // PENDING -> READY when dependencies are satisfied; dependency blocked -> BLOCKED.
+    for (const t of tasks) {
+      if (t.status !== "PENDING") continue;
+      const deps = t.dependencies.map((k) => byKey.get(k));
+      if (deps.every((d) => !d || d.status === "COMPLETED" || d.status === "CANCELLED")) {
+        this.store.updateTask(t.id, { status: "READY" });
+      } else {
+        const blocked = deps.find((d) => d && d.status === "BLOCKED");
+        const active = tasks.some((x) => ACTIVE.includes(x.status) || x.status === "REVIEW_REQUIRED" || x.status === "TESTING");
+        if (blocked && !active) {
+          this.store.updateTask(t.id, { status: "BLOCKED", blockedReason: `dependency ${blocked.key} is blocked` });
+          this.store.addEvent({ projectId, taskId: t.id, type: "task.blocked", level: "error", message: `${t.key} blocked: dependency ${blocked.key} is blocked (deadlock prevention)` });
+        }
+      }
+    }
+
+    // Unrecoverable failures in the early phases block the project.
+    for (const k of ["bootstrap", "analysis", "architecture", "planning"]) {
+      const t = this.store.getTaskByKey(projectId, k);
+      if (t?.status === "BLOCKED") {
+        this.blockProject(projectId, `${t.title} failed: ${t.blockedReason}`);
+        return;
+      }
+    }
+
+    const fresh = this.store.listTasks(projectId);
+    const live = (types: TaskType[]) => fresh.filter((t) => types.includes(t.type) && !TERMINAL.includes(t.status));
+    const project = this.store.getProject(projectId)!;
+
+    if ((project.phase === "IMPLEMENTATION" || project.phase === "REPAIR") && live(WORK_TYPES).length === 0 && live(["planning"]).length === 0) {
+      const blockedWork = fresh.filter((t) => ["implement", "repair", "docs", "conflict"].includes(t.type) && t.status === "BLOCKED" && !t.input.replanned);
+      if (blockedWork.length && (project.counters.replans ?? 0) < 1) {
+        for (const b of blockedWork) this.store.updateTask(b.id, { input: { ...b.input, replanned: true } });
+        this.replanProject(projectId, `blocked tasks: ${blockedWork.map((b) => `${b.key} (${truncateMiddle(b.blockedReason ?? "", 300)})`).join("; ")}`);
+        return;
+      }
+      if (!fresh.some((t) => ["implement", "docs", "repair"].includes(t.type) && t.status === "COMPLETED")) {
+        this.blockProject(projectId, "No implementation task could be completed.");
+        return;
+      }
+      this.startQualityCycle(project);
+      return;
+    }
+
+    if (project.phase === "PLANNING") {
+      const planning = fresh.filter((t) => t.type === "planning");
+      const latest = planning[planning.length - 1];
+      if (latest && latest.status === "BLOCKED" && live(["planning"]).length === 0) {
+        this.blockProject(projectId, `${latest.title} failed: ${latest.blockedReason}`);
+      }
+      return;
+    }
+
+    if (project.phase === "ACCEPTANCE") {
+      const n = project.counters.acceptanceCycles ?? 0;
+      const acc = fresh.find((t) => t.type === "acceptance" && t.cycle === n);
+      if (acc && acc.status === "BLOCKED") this.blockProject(projectId, `Acceptance review could not run: ${acc.blockedReason}`);
+      return;
+    }
+
+    if (project.phase === "QUALITY") {
+      const cycle = project.counters.qualityCycles ?? 0;
+      const q = fresh.find((t) => t.type === "quality" && t.cycle === cycle);
+      const reviews = fresh.filter((t) => (t.type === "security-review" || t.type === "visual-review") && t.cycle === cycle);
+      if (q && q.status === "BLOCKED") {
+        this.blockProject(projectId, `Quality verification could not run: ${q.blockedReason}`);
+        return;
+      }
+      if (q && q.status === "COMPLETED" && reviews.every((r) => TERMINAL.includes(r.status)) && !q.input.evaluated) {
+        this.store.updateTask(q.id, { input: { ...q.input, evaluated: true } });
+        try {
+          this.evaluateQuality(project, this.mustTask(q.id));
+        } catch (e) {
+          this.blockProject(projectId, `Quality evaluation failed: ${(e as Error).message}`);
+        }
+      }
+      return;
+    }
+
+    if (project.phase === "DELIVERY") {
+      // Only the newest delivery round counts (older ones may be CANCELLED by a resume).
+      const latest = (type: TaskType) => fresh.filter((t) => t.type === type && t.status !== "CANCELLED").pop();
+      const d = [latest("deliver"), latest("retrospective")].filter((t): t is Task => Boolean(t));
+      const deliver = d.find((t) => t.type === "deliver");
+      if (deliver?.status === "BLOCKED" || deliver?.status === "FAILED") {
+        this.blockProject(projectId, `Delivery failed: ${deliver.blockedReason ?? "see task log"}`);
+        return;
+      }
+      // The retrospective is informational; delivery itself must have succeeded.
+      if (deliver?.status === "COMPLETED" && d.every((t) => TERMINAL.includes(t.status))) this.completeProject(projectId);
+    }
+
+  }
+
+  // =========================================================================
+  // Success handlers
+  // =========================================================================
+
+  private handleSuccess(task: Task, ex: Execution, c: ExecutionCompletion): void {
+    const p = this.mustProject(task.projectId);
+    const out = (c.output ?? {}) as Record<string, unknown>;
+    switch (task.type) {
+      case "bootstrap": {
+        this.store.updateProject(p.id, {
+          repoPath: String(out.repoPath ?? ""),
+          homeWorkerId: ex.workerId,
+          adapter: p.adapter ?? (out.adapter && out.adapter !== "generic" ? String(out.adapter) : null),
+        });
+        for (const n of (out.notes as string[]) ?? []) this.store.addEvent({ projectId: p.id, type: "bootstrap.note", level: "decision", message: n });
+        this.completeTask(task, c, out);
+        return;
+      }
+      case "analysis": {
+        const a = AnalysisOutput.parse(out);
+        this.memory.put(p.id, "requirements.md", renderRequirements(p, a));
+        this.memory.put(p.id, "product-specification.md", a.productSpecificationMarkdown);
+        const criteria = a.acceptanceCriteria.map((x) => ({ id: x.id, text: x.text, requirementIds: x.requirementIds, verification: x.verification, mandatory: x.mandatory }));
+        p.settings.acceptanceCriteria.forEach((text, i) => criteria.push({ id: `UAC${i + 1}`, text, requirementIds: [], verification: "inspection", mandatory: true }));
+        this.store.replaceCriteria(p.id, criteria);
+        this.memory.put(p.id, "acceptance-criteria.md", renderAcceptance(this.store.listCriteria(p.id)));
+        if (a.assumptions.length || a.openQuestions.length) {
+          this.memory.addDecision(
+            p.id,
+            "Assumptions and resolved questions",
+            `# Assumptions\n\n${a.assumptions.map((x) => `- ${x}`).join("\n")}\n\n# Open questions resolved autonomously\n\n${a.openQuestions.map((q) => `- **${q.question}** → ${q.assumedAnswer}${q.blocking ? " (was blocking; assumption documented)" : ""}`).join("\n")}\n`,
+          );
+          for (const q of a.openQuestions.filter((x) => x.blocking))
+            this.store.addEvent({ projectId: p.id, type: "decision.assumption", level: "decision", message: `Assumed: ${q.question} → ${q.assumedAnswer}` });
+        }
+        this.store.updateProject(p.id, { description: a.productSummary.slice(0, 500), phase: "ARCHITECTURE" });
+        this.completeTask(task, c, { summary: a.productSummary, requirements: a.requirements.length, criteria: criteria.length });
+        this.addTask(p, {
+          key: "architecture",
+          type: "architecture",
+          title: "Architecture, feasibility and technology selection",
+          description: "Design the architecture, select technologies and define the build/test/preview commands.",
+          priority: 90,
+          complexity: "complex",
+        });
+        return;
+      }
+      case "architecture": {
+        const a = ArchitectureOutput.parse(out);
+        if (!a.feasibility.feasible) {
+          this.completeTask(task, c, { feasible: false });
+          this.blockProject(p.id, `Architect judged the project infeasible with available tooling: ${a.feasibility.blockers.join("; ")} ${a.feasibility.notes}`);
+          return;
+        }
+        this.memory.put(p.id, "architecture.md", a.architectureMarkdown);
+        for (const d of a.decisions) this.memory.addDecision(p.id, d.title, `# ${d.title}\n\n## Context\n${d.context}\n\n## Decision\n${d.decision}\n\n## Consequences\n${d.consequences}\n`);
+        const user = p.settings.commands;
+        const commands = {
+          install: user.install ?? a.commands.install,
+          build: user.build ?? a.commands.build,
+          test: user.test ?? a.commands.test,
+          lint: user.lint ?? a.commands.lint,
+          e2e: a.commands.e2e,
+          preview: user.preview ?? a.commands.preview,
+          previewUrl: a.commands.previewUrl,
+        };
+        this.memory.put(p.id, "commands.json", JSON.stringify(commands, null, 2));
+        this.memory.put(p.id, "skills.json", JSON.stringify(a.skills));
+        this.memory.put(p.id, "capabilities.json", JSON.stringify(a.requiredCapabilities));
+        this.memory.put(p.id, "interfaces/overview.md", a.interfaces.map((i) => `## ${i.name}\n\n${i.description}\n`).join("\n"));
+        const adapter = p.settings.adapter ?? (KNOWN_ADAPTERS.includes(a.adapter) ? a.adapter : "generic");
+        this.store.updateProject(p.id, { adapter, commands, phase: "PLANNING" });
+        this.store.addEvent({ projectId: p.id, type: "decision.stack", level: "decision", message: `Stack: ${a.stack.map((s) => `${s.layer}=${s.technology}`).join(", ")}; adapter ${adapter}` });
+        this.completeTask(task, c, { adapter, stack: a.stack });
+        this.addTask(p, { key: "planning", type: "planning", title: "Task decomposition and dependency planning", priority: 90, complexity: "complex" });
+        return;
+      }
+      case "planning": {
+        const plan = PlanOutput.parse(out);
+        this.applyPlan(p, task, plan, c);
+        return;
+      }
+      case "implement":
+      case "docs":
+      case "repair":
+      case "conflict": {
+        const report = ImplementationReport.parse(out);
+        if (!c.commit && task.type !== "conflict") {
+          this.handleFailure(task, ex, { ...c, status: "failed", failureClass: "implementation_bug", error: `The agent produced no code changes. Report: ${report.summary}` });
+          return;
+        }
+        if (report.incomplete.length) {
+          this.handleFailure(task, ex, {
+            ...c,
+            status: "failed",
+            failureClass: "implementation_bug",
+            error: `Implementation reported incomplete items: ${report.incomplete.join("; ")}`,
+          });
+          return;
+        }
+        this.store.updateTask(task.id, { commitSha: c.commit, result: { ...report, diffStat: c.diffStat }, validation: { gates: c.gates } });
+        const target = task.input.targetTaskId ? this.mustTask(String(task.input.targetTaskId)) : task;
+        if (target.id !== task.id) {
+          this.completeTask(task, c, { ...report });
+          this.store.resolveFindingsForTask(target.id, "review");
+        }
+        this.requestReview(p, target, ex.provider);
+        return;
+      }
+      case "review": {
+        const r = ReviewOutput.parse(out);
+        const target = this.mustTask(String(task.input.targetTaskId));
+        if (target.status === "CANCELLED") {
+          this.completeTask(task, c, { skipped: "target cancelled" });
+          return;
+        }
+        this.store.resolveFindingsForTask(target.id, "review");
+        const blocking = r.findings.filter((f) => f.blocking);
+        for (const f of r.findings) this.store.addFinding({ projectId: p.id, taskId: target.id, source: "review", ...f });
+        this.completeTask(task, c, { approve: r.approve, findings: r.findings.length, blocking: blocking.length });
+        if (r.approve && blocking.length === 0) {
+          this.store.addEvent({ projectId: p.id, taskId: target.id, type: "review.approved", level: "success", message: `Review approved ${target.key}: ${truncateMiddle(r.summary, 300)}` });
+          this.requestIntegration(p, target);
+        } else {
+          const cycles = target.reviewCycles + 1;
+          this.store.updateTask(target.id, { reviewCycles: cycles });
+          this.store.addEvent({ projectId: p.id, taskId: target.id, type: "review.changes", level: "warn", message: `Review requested changes on ${target.key} (${blocking.length} blocking)` });
+          if (cycles >= p.settings.autonomy.maxReviewCycles) {
+            this.blockTask(this.mustTask(target.id), `Review still blocking after ${cycles} repair cycles: ${blocking.map((b) => b.title).join("; ")}`);
+            return;
+          }
+          const repair = this.addTask(p, {
+            key: `${target.key}-fix${cycles}`,
+            type: "repair",
+            title: `Address review findings for ${target.key}`,
+            description: `Fix the blocking review findings for task "${target.title}".\n\nOriginal task description:\n${target.description}`,
+            role: target.role,
+            acceptanceCriteria: target.acceptanceCriteria,
+            priority: target.priority + 5,
+            branch: target.branch,
+            baseBranch: target.baseBranch,
+            requiredCaps: target.requiredCaps,
+            complexity: target.complexity,
+            input: { targetTaskId: target.id, worktreeKey: target.input.worktreeKey ?? target.key, findings: blocking, implementerProvider: null },
+          });
+          for (const f of this.store.listFindings(p.id).filter((x) => x.taskId === target.id && x.status === "open")) this.store.updateFinding(f.id, { repairTaskId: repair.id });
+        }
+        return;
+      }
+      case "integrate": {
+        const target = this.mustTask(String(task.input.targetTaskId));
+        if (target.status === "CANCELLED") {
+          this.completeTask(task, c, { ...out, skipped: "target cancelled" });
+          return;
+        }
+        const status = String(out.status);
+        if (status === "merged" || status === "already-merged") {
+          this.completeTask(task, c, out);
+          this.store.updateTask(target.id, { status: "COMPLETED", completedAt: Date.now(), commitSha: (out.sha as string) ?? target.commitSha });
+          this.store.resolveFindingsForTask(target.id);
+          this.store.addEvent({ projectId: p.id, taskId: target.id, type: "integration.merged", level: "success", message: `${target.key} integrated (${String(out.sha ?? "").slice(0, 10)})` });
+        } else if (status === "conflict") {
+          this.completeTask(task, c, out);
+          const n = this.store.listTasks(p.id).filter((t) => t.type === "conflict" && t.input.targetTaskId === target.id).length + 1;
+          this.addTask(p, {
+            key: `${target.key}-cf${n}`,
+            type: "conflict",
+            title: `Resolve merge conflicts for ${target.key}`,
+            description: `Merging ${target.branch} into the integration branch conflicted. Resolve the conflicts in the task branch.`,
+            role: "integration-manager",
+            priority: target.priority + 10,
+            branch: target.branch,
+            baseBranch: target.baseBranch,
+            requiredCaps: target.requiredCaps,
+            input: { targetTaskId: target.id, worktreeKey: target.input.worktreeKey ?? target.key, conflicts: out.conflicts ?? [] },
+          });
+          this.store.addEvent({ projectId: p.id, taskId: target.id, type: "integration.conflict", level: "warn", message: `Merge conflict integrating ${target.key}: ${(out.conflicts as string[] | undefined)?.join(", ")}` });
+        } else {
+          this.handleFailure(task, ex, { ...c, status: "failed", failureClass: "integration_conflict", error: String(out.message ?? "merge failed") });
+        }
+        return;
+      }
+      case "quality": {
+        this.store.addGateResults(p.id, task.id, task.cycle, []); // marks the cycle in the timeline
+        this.completeTask(task, c, { gates: c.gates, gui: out.gui, hasE2eTooling: out.hasE2eTooling, screenshots: out.screenshots, consoleReport: out.consoleReport });
+        const screenshots = (out.screenshots as string[] | undefined) ?? [];
+        this.addTask(p, {
+          key: `security-${task.cycle}`,
+          type: "security-review",
+          title: `Security review (cycle ${task.cycle})`,
+          priority: 70,
+          cycle: task.cycle,
+          complexity: "complex",
+          input: { cycle: task.cycle },
+        });
+        if (screenshots.length) {
+          this.addTask(p, {
+            key: `visual-${task.cycle}`,
+            type: "visual-review",
+            title: `Visual QA of screenshots (cycle ${task.cycle})`,
+            priority: 70,
+            cycle: task.cycle,
+            input: { cycle: task.cycle, screenshots, consoleReport: out.consoleReport ?? "" },
+          });
+        }
+        return;
+      }
+      case "security-review":
+      case "visual-review": {
+        const r = task.type === "security-review" ? ReviewOutput.parse(out) : VisualReviewOutput.parse(out);
+        const source = task.type === "security-review" ? "security" : "visual";
+        for (const f of this.store.listFindings(p.id).filter((x) => x.source === source && x.status === "open")) this.store.updateFinding(f.id, { status: "superseded" });
+        for (const f of r.findings) this.store.addFinding({ projectId: p.id, taskId: task.id, source, ...f });
+        this.completeTask(task, c, { summary: r.summary, findings: r.findings.length });
+        return;
+      }
+      case "acceptance": {
+        const a = AcceptanceOutput.parse(out);
+        this.completeTask(task, c, { overall: a.overall, summary: a.summary });
+        this.applyAcceptance(p, task, a);
+        return;
+      }
+      case "deliver": {
+        this.completeTask(task, c, out);
+        return;
+      }
+      case "retrospective": {
+        const r = RetrospectiveOutput.parse(out);
+        const cats: Array<[keyof typeof r, string]> = [
+          ["recommendations", "recommendation"],
+          ["decompositionImprovements", "decomposition"],
+          ["repeatedFailures", "failure"],
+          ["providerObservations", "provider"],
+          ["commonReviewFindings", "review"],
+        ];
+        for (const [k, cat] of cats) for (const text of r[k]) this.store.addLesson(p.id, cat, text);
+        this.memory.put(p.id, "retrospective.md", renderRetro(r));
+        this.completeTask(task, c, { lessons: cats.reduce((n, [k]) => n + r[k].length, 0) });
+        return;
+      }
+      default:
+        this.completeTask(task, c, out);
+    }
+  }
+
+  private applyPlan(p: Project, task: Task, plan: PlanOutput, c: ExecutionCompletion): void {
+    const existing = this.store.listTasks(p.id);
+    const reserved = new Set(existing.map((t) => t.key));
+    const isReplan = Boolean(task.input.replan);
+    const max = p.settings.autonomy.maxTasks;
+    const workTasks = plan.tasks;
+    // Replans are limited by the work still open, not by what was already delivered.
+    const activeExisting = existing.filter((t) => ["implement", "docs"].includes(t.type) && !TERMINAL.includes(t.status)).length;
+    if (workTasks.length === 0 && !isReplan) throw new Error("Plan contains no tasks");
+    if (workTasks.length + (isReplan ? activeExisting : 0) > max) {
+      throw new Error(`Plan has ${workTasks.length} tasks; the project limit is ${max}. Merge related work into fewer, larger tasks.`);
+    }
+    // Key normalisation + collision handling
+    const keyMap = new Map<string, string>();
+    for (const t of workTasks) {
+      let k = slugify(t.key, 30) || `t${keyMap.size + 1}`;
+      while (reserved.has(k) || [...keyMap.values()].includes(k)) k = `${k}-n`;
+      keyMap.set(t.key, k);
+    }
+    const resolveDep = (d: string) => keyMap.get(d) ?? (reserved.has(d) ? d : null);
+    // Cycle detection (Kahn)
+    const nodes = workTasks.map((t) => keyMap.get(t.key)!);
+    const edges = new Map(nodes.map((n) => [n, new Set<string>()]));
+    workTasks.forEach((t) => {
+      for (const d of t.dependsOn) {
+        const r = keyMap.get(d);
+        if (r && r !== keyMap.get(t.key)) edges.get(keyMap.get(t.key)!)!.add(r);
+      }
+    });
+    const indeg = new Map(nodes.map((n) => [n, edges.get(n)!.size]));
+    const queue = nodes.filter((n) => indeg.get(n) === 0);
+    let seen = 0;
+    while (queue.length) {
+      const n = queue.shift()!;
+      seen++;
+      for (const m of nodes) if (edges.get(m)!.has(n)) {
+        indeg.set(m, indeg.get(m)! - 1);
+        if (indeg.get(m) === 0) queue.push(m);
+      }
+    }
+    if (seen !== nodes.length) throw new Error("The task graph contains a circular dependency. Produce an acyclic plan.");
+
+    for (const r of plan.customRoles) {
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(r.id)) continue;
+      this.store.putRole(p.id, r.id, { role: r.role, instructions: r.instructions, skills: r.skills, requiredCapabilities: r.requiredCapabilities, category: "custom", preferredProviders: ["claude-code", "codex"] }, `planner:${task.key}`);
+      this.store.addEvent({ projectId: p.id, type: "role.created", level: "decision", message: `Dynamic role created: ${r.role} (${r.id})` });
+    }
+    if (isReplan) {
+      for (const k of plan.cancelTaskKeys) {
+        const t = existing.find((x) => x.key === k);
+        if (t && !["COMPLETED", "CANCELLED"].includes(t.status)) {
+          this.store.updateTask(t.id, { status: "CANCELLED", blockedReason: `cancelled by replan ${task.key}` });
+          this.store.addEvent({ projectId: p.id, taskId: t.id, type: "task.cancelled", level: "decision", message: `Replan cancelled ${t.key}` });
+        }
+      }
+    }
+    const projectCaps = safeArr(this.memory.get(p.id, "capabilities.json")) as string[];
+    const created: Task[] = [];
+    for (const t of workTasks) {
+      const role = t.role.trim().toLowerCase().replace(/\s+/g, "-");
+      const isDocs = /doc/.test(role);
+      created.push(
+        this.addTask(p, {
+          key: keyMap.get(t.key)!,
+          type: isDocs ? "docs" : "implement",
+          title: t.title,
+          description: t.description,
+          role,
+          acceptanceCriteria: t.acceptanceCriteria,
+          dependencies: t.dependsOn.map(resolveDep).filter((d): d is string => Boolean(d)),
+          priority: Math.max(1, Math.min(99, t.priority)),
+          requiredCaps: [...new Set([...t.requiredCapabilities, ...projectCaps])].filter(Boolean),
+          complexity: t.complexity,
+          skills: t.skills,
+        }),
+      );
+    }
+    const allTasks = this.store.listTasks(p.id);
+    if (!isReplan && !allTasks.some((t) => t.type === "docs")) {
+      created.push(
+        this.addTask(p, {
+          key: "documentation",
+          type: "docs",
+          title: "Project documentation",
+          description: "Write README.md (overview, requirements, setup, run, test, build, project structure) and any architecture notes, based on the actual code.",
+          role: "documentation-engineer",
+          dependencies: created.map((t) => t.key),
+          priority: 10,
+          requiredCaps: projectCaps,
+        }),
+      );
+    }
+    this.memory.put(
+      p.id,
+      `tasks/plan-${task.key}.md`,
+      `# Plan (${task.key})\n\n${plan.notes}\n\n${created.map((t) => `- **${t.key}** (${t.role}) ${t.title}${t.dependencies.length ? ` ← ${t.dependencies.join(", ")}` : ""}`).join("\n")}\n`,
+    );
+    this.store.updateProject(p.id, { phase: "IMPLEMENTATION" });
+    this.completeTask(task, c, { tasks: created.length, notes: plan.notes });
+    this.store.addEvent({ projectId: p.id, type: "plan.created", level: "decision", message: `${isReplan ? "Replan" : "Plan"}: ${created.length} task(s) scheduled` });
+  }
+
+  private requestReview(p: Project, target: Task, implementerProvider: string | null): void {
+    // Count existing rounds: reviewCycles only grows on rejected reviews, so a
+    // re-review after a conflict resolution would otherwise reuse a finished key.
+    const n = this.store.listTasks(p.id).filter((t) => t.type === "review" && t.input.targetTaskId === target.id).length + 1;
+    this.store.updateTask(target.id, { status: "REVIEW_REQUIRED" });
+    this.addTask(p, {
+      key: `${target.key}-review${n}`,
+      type: "review",
+      title: `Independent review of ${target.key} (round ${n})`,
+      description: `Review the changes of task "${target.title}".\n\n${target.description}`,
+      acceptanceCriteria: target.acceptanceCriteria,
+      priority: target.priority + 20,
+      branch: target.branch,
+      baseBranch: target.baseBranch,
+      complexity: "complex",
+      input: { targetTaskId: target.id, worktreeKey: target.input.worktreeKey ?? target.key, implementerProvider, review: true },
+    });
+  }
+
+  private requestIntegration(p: Project, target: Task): void {
+    const n = this.store.listTasks(p.id).filter((t) => t.type === "integrate" && t.input.targetTaskId === target.id).length + 1;
+    this.store.updateTask(target.id, { status: "TESTING" });
+    this.addTask(p, {
+      key: `${target.key}-int${n}`,
+      type: "integrate",
+      title: `Integrate ${target.key}`,
+      priority: target.priority + 30,
+      branch: target.branch,
+      baseBranch: target.baseBranch,
+      input: { targetTaskId: target.id, worktreeKey: target.input.worktreeKey ?? target.key },
+    });
+  }
+
+  private startQualityCycle(p: Project): void {
+    const cycle = (p.counters.qualityCycles ?? 0) + 1;
+    if (cycle - (p.counters.qualityBase ?? 0) > p.settings.autonomy.maxQualityCycles) {
+      this.blockProject(p.id, `Quality gates still failing after ${cycle - 1 - (p.counters.qualityBase ?? 0)} repair cycles.`);
+      return;
+    }
+    this.store.updateProject(p.id, { phase: "QUALITY", counters: { ...p.counters, qualityCycles: cycle } });
+    this.addTask(p, {
+      key: `quality-${cycle}`,
+      type: "quality",
+      title: `Quality gates (cycle ${cycle})`,
+      description: "Install, compile, build, lint, run unit/integration/e2e tests, capture screenshots, measure performance and audit dependencies on the integration branch.",
+      priority: 80,
+      cycle,
+      requiredCaps: safeArr(this.memory.get(p.id, "capabilities.json")) as string[],
+    });
+    this.store.addEvent({ projectId: p.id, type: "phase.quality", message: `Quality verification cycle ${cycle} started` });
+  }
+
+  private evaluateQuality(p: Project, q: Task): void {
+    const res = (q.result ?? {}) as { gates?: GateResult[]; gui?: string; hasE2eTooling?: boolean };
+    const gui = (res.gui ?? "none") as "web" | "mobile" | "game" | "desktop" | "none";
+    const findings = this.store.listFindings(p.id);
+    const visualTask = this.store.listTasks(p.id).find((t) => t.type === "visual-review" && t.cycle === q.cycle);
+    const securityTask = this.store.listTasks(p.id).find((t) => t.type === "security-review" && t.cycle === q.cycle);
+    const evaluation = evaluateGates({
+      workerGates: res.gates ?? [],
+      reviewFindings: findings.filter((f) => f.source === "review"),
+      securityFindings: findings.filter((f) => f.source === "security"),
+      visualFindings: visualTask?.status === "COMPLETED" ? findings.filter((f) => f.source === "visual") : null,
+      previous: this.store.listGateResults(p.id).filter((g) => g.cycle < q.cycle),
+      policy: { gui, hasE2eTooling: Boolean(res.hasE2eTooling), optional: defaultOptionalGates(gui) },
+      securityReviewed: securityTask?.status === "COMPLETED",
+    });
+    this.store.addGateResults(p.id, q.id, q.cycle, evaluation.results);
+    this.memory.put(
+      p.id,
+      `test-reports/quality-cycle-${q.cycle}.md`,
+      `# Quality cycle ${q.cycle}\n\n| Gate | Status | Summary |\n|---|---|---|\n${evaluation.results.map((g) => `| ${g.gate} | ${g.status} | ${g.summary.replace(/\|/g, "\\|").replace(/\n/g, " ")} |`).join("\n")}\n`,
+    );
+    if (evaluation.passed) {
+      this.store.addEvent({ projectId: p.id, type: "quality.passed", level: "success", message: `All required quality gates passed in cycle ${q.cycle}` });
+      this.startAcceptance(p, evaluation.results, evaluation.unverified.map((u) => u.gate));
+      return;
+    }
+    if (evaluation.repairable.length === 0) {
+      this.blockProject(p.id, `Required gates are blocked by missing tooling/environment: ${evaluation.environmentBlocked.map((g) => `${g.gate} (${g.summary})`).join("; ")}`);
+      return;
+    }
+    // Repair tasks per failing gate, with repeated-failure detection.
+    const counters = { ...(this.mustProject(p.id).counters) };
+    const fps = { ...(counters.fingerprints ?? {}) };
+    let created = 0;
+    for (const g of evaluation.repairable) {
+      const fp = failureFingerprint(`gate:${g.gate}`, `${g.summary}\n${g.output}`);
+      fps[fp] = (fps[fp] ?? 0) + 1;
+      if (fps[fp] >= 3) {
+        this.store.addEvent({ projectId: p.id, type: "repair.exhausted", level: "error", message: `Gate ${g.gate} failed identically ${fps[fp]} times; automated strategies exhausted` });
+        continue;
+      }
+      const repeated = fps[fp] === 2;
+      const relevantFindings =
+        g.gate === "security"
+          ? findings.filter((f) => f.source === "security" && f.status === "open" && (f.blocking || f.severity === "critical"))
+          : g.gate === "code_review"
+            ? findings.filter((f) => f.source === "review" && f.status === "open" && f.blocking)
+            : g.gate === "visual"
+              ? findings.filter((f) => f.source === "visual" && f.status === "open" && f.blocking)
+              : [];
+      const prevRepair = this.store.listTasks(p.id).filter((t) => t.input.gate === g.gate && t.type === "repair").pop();
+      this.addTask(p, {
+        key: `q${q.cycle}-${g.gate.replace(/_/g, "-")}`,
+        type: "repair",
+        title: `Repair failing gate: ${g.gate}`,
+        description: `Quality gate "${g.gate}" is ${g.status}: ${g.summary}`,
+        role: repairRoleForGate(g.gate, gui),
+        priority: 85,
+        cycle: q.cycle,
+        requiredCaps: safeArr(this.memory.get(p.id, "capabilities.json")) as string[],
+        input: {
+          gate: g.gate,
+          failureOutput: g.output || g.summary,
+          findings: relevantFindings.length ? relevantFindings : undefined,
+          strategyNote: repeated
+            ? `This gate failed in the same way in the previous cycle despite a repair attempt (task ${prevRepair?.key ?? "?"}). The previous approach did not work: investigate the root cause more deeply and use a different approach.`
+            : undefined,
+          avoidProvider: repeated ? (prevRepair?.lastProvider ?? null) : null,
+        },
+      });
+      created++;
+    }
+    this.store.updateProject(p.id, { counters: { ...counters, fingerprints: fps }, phase: "REPAIR" });
+    if (created === 0) {
+      this.blockProject(p.id, `Quality gates keep failing identically after repeated repairs: ${evaluation.repairable.map((g) => g.gate).join(", ")}`);
+      return;
+    }
+    this.store.addEvent({ projectId: p.id, type: "repair.created", level: "warn", message: `Quality cycle ${q.cycle} failed (${evaluation.repairable.map((g) => g.gate).join(", ")}); ${created} repair task(s) created` });
+  }
+
+  private startAcceptance(p: Project, gates: GateResult[], unverified: string[]): void {
+    const n = (p.counters.acceptanceCycles ?? 0) + 1;
+    this.store.updateProject(p.id, { phase: "ACCEPTANCE", counters: { ...this.mustProject(p.id).counters, acceptanceCycles: n } });
+    const evidence = [
+      "Gate results (latest cycle):",
+      ...gates.map((g) => `- ${g.gate}: ${g.status} — ${truncateMiddle(g.summary, 400)}`),
+      unverified.length ? `\nNot verified (tooling unavailable / not required): ${unverified.join(", ")}` : "",
+      "\nArtifacts:",
+      ...this.store
+        .listArtifacts(p.id)
+        .slice(0, 40)
+        .map((a) => `- ${a.kind}: ${a.name}`),
+    ].join("\n");
+    this.addTask(p, {
+      key: `acceptance-${n}`,
+      type: "acceptance",
+      title: `Acceptance review against original requirements (round ${n})`,
+      priority: 90,
+      cycle: n,
+      complexity: "complex",
+      input: { gateEvidence: evidence },
+    });
+  }
+
+  private applyAcceptance(p: Project, task: Task, a: AcceptanceOutput): void {
+    const criteria = this.store.listCriteria(p.id);
+    for (const c of a.criteria) if (criteria.some((x) => x.id === c.id)) this.store.updateCriterion(p.id, c.id, c.status, `${c.evidence}${c.notes ? ` — ${c.notes}` : ""}`);
+    const updated = this.store.listCriteria(p.id);
+    const missing = updated.filter((c) => c.mandatory && c.status !== "verified");
+    this.memory.put(p.id, "acceptance-criteria.md", renderAcceptance(updated));
+    this.store.addGateResults(p.id, task.id, this.mustProject(p.id).counters.qualityCycles ?? 0, [
+      {
+        gate: "requirements",
+        status: missing.length === 0 && a.overall === "accepted" ? "passed" : "failed",
+        summary: missing.length ? `${missing.length} mandatory criteria not verified: ${missing.map((m) => m.id).join(", ")}` : `all ${updated.filter((c) => c.mandatory).length} mandatory criteria verified`,
+      },
+    ]);
+    if (a.overall === "accepted" && missing.length === 0) {
+      this.store.updateProject(p.id, { phase: "DELIVERY" });
+      // Keys carry the acceptance round: a resume cancels a blocked delivery and a
+      // later acceptance must create a fresh one (addTask returns existing keys).
+      const round = task.cycle || 1;
+      const dkey = round > 1 ? `deliver-${round}` : "deliver";
+      this.addTask(p, { key: dkey, type: "deliver", title: "Final delivery: reports, artifacts, release preparation", priority: 90, cycle: round });
+      this.addTask(p, {
+        key: round > 1 ? `retrospective-${round}` : "retrospective",
+        cycle: round,
+        type: "retrospective",
+        title: "Project retrospective",
+        priority: 20,
+        complexity: "light",
+        role: "documentation-engineer",
+        input: { history: this.historySummary(p.id) },
+        description: this.historySummary(p.id),
+      });
+      this.store.addEvent({ projectId: p.id, type: "acceptance.accepted", level: "success", message: `Acceptance review passed: ${truncateMiddle(a.summary, 300)}` });
+      return;
+    }
+    const pc = this.mustProject(p.id).counters;
+    const cycles = (pc.acceptanceCycles ?? 1) - (pc.acceptanceBase ?? 0);
+    if (cycles >= p.settings.autonomy.maxAcceptanceCycles + 1 || a.repairs.length === 0) {
+      this.blockProject(p.id, `Acceptance rejected (${missing.map((m) => m.id).join(", ") || a.overall}): ${a.summary}`);
+      return;
+    }
+    a.repairs.forEach((r, i) =>
+      this.addTask(p, {
+        key: `a${task.cycle}-fix${i + 1}`,
+        type: "repair",
+        title: r.title,
+        description: `${r.description}\n\nUnmet acceptance criteria: ${r.criteriaIds.join(", ")}\n${updated
+          .filter((c) => r.criteriaIds.includes(c.id))
+          .map((c) => `- ${c.id}: ${c.text} (evidence: ${c.evidence ?? "none"})`)
+          .join("\n")}`,
+        role: /test|e2e/i.test(r.title + r.description) ? "qa-engineer" : /ui|page|screen|layout|visual|responsive/i.test(r.title + r.description) ? "frontend-developer" : "backend-developer",
+        priority: 85,
+        cycle: task.cycle,
+        requiredCaps: safeArr(this.memory.get(p.id, "capabilities.json")) as string[],
+        input: { acceptance: true, criteriaIds: r.criteriaIds },
+      }),
+    );
+    this.store.updateProject(p.id, { phase: "REPAIR" });
+    this.store.addEvent({ projectId: p.id, type: "acceptance.rejected", level: "warn", message: `Acceptance rejected; ${a.repairs.length} repair task(s) created` });
+  }
+
+  // =========================================================================
+  // Failure handling
+  // =========================================================================
+
+  private handleFailure(task: Task, ex: Execution, c: ExecutionCompletion): void {
+    const p = this.mustProject(task.projectId);
+    const cls = c.failureClass ?? "unknown";
+    const error = c.error ?? "unknown error";
+
+    // Provider-level failures: route elsewhere / wait, without burning an attempt.
+    if (PROVIDER_FAILURES.has(cls) || (cls === "missing_credentials" && ex.provider)) {
+      const until = Date.now() + (cls === "rate_limited" ? (c.retryAfterMs ?? 30 * 60_000) : cls === "missing_credentials" ? 6 * 3_600_000 : 10 * 60_000);
+      if (ex.provider) this.store.setProviderCooldown(ex.workerId, ex.provider, until, error, cls);
+      const providerFailures = Number(task.input.providerFailures ?? 0) + 1;
+      if (providerFailures > 8) {
+        this.blockTask(task, `Providers failed ${providerFailures} times (${cls}): ${truncateMiddle(error, 500)}`);
+        return;
+      }
+      this.store.updateTask(task.id, { status: "READY", attempts: Math.max(0, task.attempts - 1), input: { ...task.input, providerFailures, avoidProvider: ex.provider }, notBefore: Date.now() + 5000 });
+      this.store.addEvent({
+        projectId: p.id,
+        taskId: task.id,
+        type: "provider.fallback",
+        level: "warn",
+        message: `${ex.provider ?? "provider"} ${cls.replace(/_/g, " ")} on ${ex.workerId} (until ${new Date(until).toLocaleTimeString()}); ${task.key} preserved and re-queued for another authorised provider or later`,
+      });
+      return;
+    }
+    if (cls === "environment_failure") {
+      const excluded = [...new Set([...((task.input.excludeWorkers as string[]) ?? []), ex.workerId])];
+      const others = this.store.listWorkers().filter((w) => !excluded.includes(w.id) && w.status === "online");
+      if (others.length === 0 || excluded.length > 3) {
+        this.blockTask(task, `Environment failure: ${truncateMiddle(error, 1500)}`);
+        return;
+      }
+      this.store.updateTask(task.id, { status: "READY", input: { ...task.input, excludeWorkers: excluded } });
+      this.store.addEvent({ projectId: p.id, taskId: task.id, type: "recovery.reassign", level: "warn", message: `${task.key}: environment failure on ${ex.workerId}; reassigning to another worker` });
+      return;
+    }
+    if (cls === "missing_credentials") {
+      this.blockTask(task, `Missing credentials: ${truncateMiddle(error, 1000)}`);
+      return;
+    }
+
+    const fp = ex.fingerprint ?? failureFingerprint(cls, error);
+    const same = fp === task.lastFingerprint;
+    const max = Math.min(task.maxAttempts, p.settings.autonomy.maxTaskAttempts);
+    if (task.attempts >= max) {
+      this.blockTask(task, `Failed ${task.attempts} attempts (${cls}). Last error: ${truncateMiddle(error, 1500)}`);
+      return;
+    }
+    const delay = backoffMs(task.attempts, 15, 2, 600);
+    const input: Record<string, unknown> = { ...task.input };
+    delete input.resume;
+    if (c.output && typeof (c.output as Record<string, unknown>).validationOutput === "string") input.validationOutput = (c.output as Record<string, unknown>).validationOutput;
+    else delete input.validationOutput;
+    if (same) {
+      input.strategyNote = `Attempt ${task.attempts} failed with the same error as the previous attempt. Repeating the same approach will not work: re-read the failure evidence, find the root cause and change strategy.`;
+      input.avoidProvider = ex.provider;
+    } else if (ex.sessionId && ex.provider && CODE_TYPES.includes(task.type)) {
+      input.resume = { provider: ex.provider, sessionId: ex.sessionId };
+    }
+    this.store.updateTask(task.id, { status: "RETRYING", notBefore: Date.now() + delay, lastFingerprint: fp, input });
+    this.store.addEvent({
+      projectId: p.id,
+      taskId: task.id,
+      type: "task.retry",
+      level: "warn",
+      message: `${task.key} attempt ${task.attempts} failed (${cls}); retry in ${Math.round(delay / 1000)}s${same ? " with a changed strategy (duplicate failure detected)" : ""}`,
+      data: { fingerprint: fp },
+    });
+  }
+
+  private blockTask(task: Task, reason: string): void {
+    this.store.updateTask(task.id, { status: "BLOCKED", blockedReason: reason, leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+    this.store.addEvent({ projectId: task.projectId, taskId: task.id, type: "task.blocked", level: "error", message: `${task.key} blocked: ${truncateMiddle(reason, 400)}` });
+    const ki = this.memory.get(task.projectId, "known-issues.md") ?? "# Known issues\n";
+    this.memory.put(task.projectId, "known-issues.md", `${ki.replace("_None recorded yet._\n", "")}\n## ${task.key}: ${task.title}\n\n${reason}\n`);
+    // A blocked target of a review/integration cycle unblocks its helper tasks.
+    if (task.input.targetTaskId) {
+      const target = this.store.getTask(String(task.input.targetTaskId));
+      if (target && !TERMINAL.includes(target.status)) this.blockTask(target, `helper task ${task.key} blocked: ${reason}`);
+    }
+  }
+
+  private blockProject(projectId: string, reason: string): void {
+    const p = this.mustProject(projectId);
+    if (p.status === "blocked") return;
+    this.store.updateProject(projectId, { status: "blocked", blocker: reason });
+    this.memory.put(projectId, "blocker-report.md", blockerReport(this.store, this.mustProject(projectId), reason));
+    this.store.addEvent({ projectId, type: "project.blocked", level: "error", message: `Project blocked: ${truncateMiddle(reason, 500)}` });
+    this.memory.snapshot(projectId);
+  }
+
+  private completeProject(projectId: string): void {
+    const p = this.store.updateProject(projectId, { status: "completed", phase: "DONE", completedAt: Date.now() });
+    this.memory.put(projectId, "final-report.md", finalReport(this.store, p));
+    this.store.addEvent({ projectId, type: "project.completed", level: "success", message: "Project delivered: all required gates passed and acceptance verified" });
+    this.memory.snapshot(projectId);
+  }
+
+  // =========================================================================
+  // Helpers
+  // =========================================================================
+
+  private completeTask(task: Task, c: ExecutionCompletion, result: Record<string, unknown>): void {
+    this.store.updateTask(task.id, { status: "COMPLETED", completedAt: Date.now(), result: { ...result, summary: result.summary ?? c.summary } });
+  }
+
+  addTask(
+    p: Project,
+    t: Partial<Task> & { key: string; type: TaskType; title: string },
+  ): Task {
+    const existing = this.store.getTaskByKey(p.id, t.key);
+    if (existing) return existing; // idempotent creation
+    const isCode = CODE_TYPES.includes(t.type);
+    return this.store.createTask({
+      projectId: p.id,
+      status: "PENDING",
+      description: "",
+      branch: t.branch ?? (isCode ? `studio/task/${t.key}` : null),
+      baseBranch: t.baseBranch ?? (isCode ? "studio/integration" : null),
+      maxAttempts: p.settings.autonomy.maxTaskAttempts,
+      ...t,
+    });
+  }
+
+  private promptInputs(p: Project, task: Task) {
+    const docs: Record<string, string | null> = {};
+    for (const d of ["product-specification.md", "architecture.md", "commands.json"]) docs[d] = this.memory.get(p.id, d);
+    const prev = this.store
+      .listExecutions({ taskId: task.id, limit: 5 })
+      .filter((e) => e.status === "failed")
+      .map((e) => ({ attempt: e.attempt, provider: e.provider, failureClass: e.failureClass, error: e.error }));
+    const refs = this.store
+      .listDocs(p.id)
+      .filter((d) => d.path.startsWith("references/"))
+      .map((d) => ({ name: d.path.slice(11), content: this.store.getDoc(p.id, d.path) ?? "" }));
+    const lessons = this.store
+      .listLessons(50)
+      .filter((l) => l.status === "accepted")
+      .map((l) => l.text);
+    return { project: p, task, docs, criteria: this.store.listCriteria(p.id), tasks: this.store.listTasks(p.id), previousFailures: prev, references: refs, lessons };
+  }
+
+  historySummary(projectId: string): string {
+    const execs = this.store.listExecutions({ projectId, limit: 500 });
+    const tasks = this.store.listTasks(projectId);
+    const lines = [
+      `Tasks: ${tasks.length} (${tasks.filter((t) => t.status === "COMPLETED").length} completed, ${tasks.filter((t) => t.status === "BLOCKED").length} blocked)`,
+      `Executions: ${execs.length}; failed: ${execs.filter((e) => e.status === "failed").length}; lost: ${execs.filter((e) => e.status === "lost").length}`,
+      "Failures:",
+      ...execs.filter((e) => e.status === "failed").slice(0, 30).map((e) => `- ${e.taskType} via ${e.provider}: ${e.failureClass} ${truncateMiddle(e.error ?? "", 200)}`),
+      "Review findings:",
+      ...this.store.listFindings(projectId).slice(0, 30).map((f) => `- [${f.source}/${f.severity}] ${f.title}`),
+      "Gate history:",
+      ...this.store.listGateResults(projectId).map((g) => `- cycle ${g.cycle} ${g.gate}: ${g.status}`),
+    ];
+    return truncateMiddle(lines.join("\n"), 12_000);
+  }
+
+  private notifyOnce(key: string, fn: () => void, everyMs = 10 * 60_000): void {
+    const last = this.waitingNotified.get(key) ?? 0;
+    if (Date.now() - last < everyMs) return;
+    this.waitingNotified.set(key, Date.now());
+    fn();
+  }
+
+  private mustProject(id: string): Project {
+    const p = this.store.getProject(id);
+    if (!p) throw new NotFoundError(`project ${id} not found`);
+    return p;
+  }
+  private mustTask(id: string): Task {
+    const t = this.store.getTask(id);
+    if (!t) throw new NotFoundError(`task ${id} not found`);
+    return t;
+  }
+
+  pendingCancellations(): string[] {
+    return [...this.cancelRequests.keys()];
+  }
+}
+
+export class NotFoundError extends Error {}
+
+function isAgentType(t: TaskType): boolean {
+  return !["bootstrap", "integrate", "quality", "deliver", "preview"].includes(t);
+}
+
+function schemaKey(t: TaskType): OutputSchemaKey {
+  return t as OutputSchemaKey;
+}
+
+function safeArr(text: string | null): unknown[] {
+  if (!text) return [];
+  try {
+    const v = JSON.parse(text);
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function renderRetro(r: RetrospectiveOutput): string {
+  const sec = (t: string, xs: string[]) => `## ${t}\n\n${xs.length ? xs.map((x) => `- ${x}`).join("\n") : "_none_"}\n`;
+  return [
+    "# Retrospective\n",
+    sec("Successful strategies", r.successfulStrategies),
+    sec("Repeated failures", r.repeatedFailures),
+    sec("Useful skills", r.usefulSkills),
+    sec("Inefficient workflows", r.inefficientWorkflows),
+    sec("Provider observations", r.providerObservations),
+    sec("Common review findings", r.commonReviewFindings),
+    sec("Task decomposition improvements", r.decompositionImprovements),
+    sec("Recommendations (proposed; require approval before reuse)", r.recommendations),
+  ].join("\n");
+}
+
+/** Worker availability windows; empty schedule means always available. */
+export function withinSchedule(w: Worker, d: Date): boolean {
+  if (!w.schedule?.length) return true;
+  const minutes = d.getHours() * 60 + d.getMinutes();
+  const parse = (s: string) => {
+    const [h, m] = s.split(":").map(Number);
+    return h * 60 + (m || 0);
+  };
+  return w.schedule.some((win) => {
+    if (!win.days.includes(d.getDay())) return false;
+    const from = parse(win.from);
+    const to = parse(win.to);
+    return from <= to ? minutes >= from && minutes < to : minutes >= from || minutes < to;
+  });
+}
+
+export type { Phase };
