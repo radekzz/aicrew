@@ -120,6 +120,13 @@ export default function ProjectPage() {
         </div>
       )}
 
+      {p.phase === "DELIVERY" && Boolean(p.counters?.awaitingDeliveryApproval) && !p.counters?.deliveryApprovedAt && (
+        <div className="mx-6 mt-4 rounded-md border border-emerald-500/30 bg-emerald-500/8 px-4 py-2.5 text-[13px] text-emerald-100" role="status">
+          <span className="font-semibold text-emerald-300">Awaiting delivery approval: </span>
+          the work is finished on <span className="font-mono">studio/integration</span>; the main branch stays unchanged until you click <strong>Approve delivery</strong>.
+        </div>
+      )}
+
       <div className="flex-1 p-6 pt-4">
         <Tabs value={activeTab}>
           <TabsContent value="mission"><MissionControl data={data} onOpenTask={openTask} selectedTask={selectedTask} /></TabsContent>

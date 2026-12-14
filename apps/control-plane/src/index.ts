@@ -9,6 +9,7 @@ import fastifyStatic from "@fastify/static";
 import { z, ZodError } from "zod";
 import { Store } from "@aicrew/persistence";
 import { Catalog, NotFoundError, Orchestrator } from "@aicrew/orchestrator";
+import type { Skill } from "@aicrew/skills-engine";
 import {
   ExecutionCompletion,
   Heartbeat,
@@ -25,6 +26,10 @@ import {
   saveMcpServers,
   resolveFolderInput,
   updateConfigFile,
+  BUILTIN_PROVIDERS,
+  WORKER_CAPABILITIES,
+  isValidModelId,
+  ProviderSettingsInput,
   WorkerRegistration,
   type StudioConfig,
 } from "@aicrew/shared";
@@ -62,7 +67,14 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
   registerSecretValues([cfg.adminToken, cfg.workerToken]);
   mkdirSync(cfg.home, { recursive: true });
   const store = new Store(cfg.dbPath);
-  const catalog = new Catalog(cfg.repoRoot);
+  const catalog = new Catalog(cfg.repoRoot, join(cfg.home, "catalog"));
+  // Optional provider overrides of this installation (config.json); empty = detected providers as they are.
+  let providerSettings: ProviderSettingsInput = {
+    disabled: cfg.providers.disabled.filter((x): x is ProviderSettingsInput["disabled"][number] => (BUILTIN_PROVIDERS as readonly string[]).includes(x)),
+    order: cfg.providers.order.filter((x): x is ProviderSettingsInput["order"][number] => (BUILTIN_PROVIDERS as readonly string[]).includes(x)),
+    models: Object.fromEntries(Object.entries(cfg.providers.models).filter(([k, v]) => (BUILTIN_PROVIDERS as readonly string[]).includes(k) && isValidModelId(v))),
+    ollama: { host: cfg.ollama.host, roleModels: Object.fromEntries(Object.entries(cfg.ollama.roleModels).filter(([, v]) => isValidModelId(v))) },
+  };
   const app = Fastify({
     logger: opts.logger ?? { level: process.env.LOG_LEVEL ?? "info", redact: ["req.headers.authorization"] },
     // Per-request logs would be dominated by worker polling; errors are still logged.
@@ -82,6 +94,7 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     projectsDir: () => (projectsDirActive ? projectsDir : null),
     reservedDirs: [cfg.home, cfg.workspacesDir, cfg.dataDir, cfg.artifactsDir],
     connectedMcp: () => loadMcpServers(cfg.home).filter((m) => m.enabled).map((m) => m.name),
+    providerSettings: () => ({ disabled: providerSettings.disabled, order: providerSettings.order, models: providerSettings.models as Record<string, string>, ollamaRoleModels: providerSettings.ollama.roleModels }),
     log: (level, msg, data) => app.log[level]({ data }, msg),
   });
   if (catalog.errors.length) app.log.warn({ errors: catalog.errors }, "catalog load errors");
@@ -187,6 +200,12 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     const { reason } = z.object({ reason: z.string().min(1).max(4000) }).parse(req.body);
     return orchestrator.replanProject(req.params.id, reason);
   });
+  /** Lets delivery update the main branch of a project waiting for approval (settings.deliveryRequiresApproval). */
+  app.post<{ Params: { id: string } }>("/api/projects/:id/approve-delivery", async (req) => {
+    const p = orchestrator.approveDelivery(req.params.id);
+    store.audit({ projectId: p.id, actor: "admin", action: "delivery.approve", detail: `delivery approved for ${p.name}` });
+    return p;
+  });
   app.patch<{ Params: { id: string } }>("/api/projects/:id/settings", async (req) => orchestrator.updateSettings(req.params.id, z.record(z.string(), z.unknown()).parse(req.body)));
   app.delete<{ Params: { id: string } }>("/api/projects/:id", async (req, reply) => {
     const p = store.getProject(req.params.id);
@@ -232,6 +251,14 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
 
   app.post<{ Params: { id: string } }>("/api/tasks/:id/retry", async (req) => orchestrator.retryTask(req.params.id));
   app.post<{ Params: { id: string } }>("/api/tasks/:id/cancel", async (req) => orchestrator.cancelTask(req.params.id));
+  app.patch<{ Params: { id: string } }>("/api/tasks/:id", { bodyLimit: 128 * 1024 }, async (req) => {
+    const { acceptanceCriteria } = z
+      .strictObject({ acceptanceCriteria: z.array(z.string().trim().min(1).max(2000)).max(50) })
+      .parse(req.body);
+    const t = orchestrator.updateTaskCriteria(req.params.id, acceptanceCriteria);
+    store.audit({ projectId: t.projectId, actor: "admin", action: "task.update", detail: `${t.key}: acceptance criteria (${acceptanceCriteria.length})` });
+    return t;
+  });
   app.get<{ Querystring: { projectId?: string; status?: string; limit?: string } }>("/api/executions", async (req) =>
     store.listExecutions({ projectId: req.query.projectId, status: req.query.status, limit: Number(req.query.limit ?? 200) }),
   );
@@ -247,8 +274,77 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     const stats = store.metrics().byProvider;
     return { workers: store.listWorkers().map((w) => ({ workerId: w.id, status: w.status, providers: w.providers })), cooldowns, stats };
   });
-  app.get("/api/agents", async () => [...catalog.agents.values()]);
-  app.get("/api/skills", async () => [...catalog.skills.values()].map((s) => ({ ...s, body: s.body.slice(0, 4000) })));
+  // ---------------------------------------------------------------- provider settings (optional overrides)
+  app.get("/api/provider-settings", async () => ({ ...providerSettings, ollamaHostFromEnv: Boolean(process.env.OLLAMA_HOST) }));
+  app.put("/api/provider-settings", async (req) => {
+    const next = ProviderSettingsInput.parse(req.body);
+    if (opts.persistSettings !== false) {
+      updateConfigFile({ providers: { disabled: next.disabled, order: next.order, models: next.models as Record<string, string> }, ollama: next.ollama }, cfg.home);
+    }
+    const hostChanged = next.ollama.host !== providerSettings.ollama.host;
+    providerSettings = next;
+    store.audit({
+      actor: "admin",
+      action: "providers.settings",
+      detail: `disabled=[${next.disabled.join(",")}] order=[${next.order.join(",")}] models=${JSON.stringify(next.models)} ollama=${next.ollama.host} roleModels=${Object.keys(next.ollama.roleModels).length}`,
+    });
+    // The Ollama host is used by the workers: they pick it up when they re-detect.
+    if (hostChanged) orchestrator.requestRedetect();
+    return { ...providerSettings, ollamaHostFromEnv: Boolean(process.env.OLLAMA_HOST) };
+  });
+  /** Asks workers to re-detect tools and providers now (delivered with their next heartbeat, within ~10 s). */
+  app.post("/api/providers/redetect", async (req) => {
+    const { workerId } = z.object({ workerId: z.string().max(80).optional() }).strict().parse(req.body ?? {});
+    const workers = orchestrator.requestRedetect(workerId);
+    store.audit({ actor: "admin", action: "providers.redetect", detail: workers.join(", ") || "no online worker" });
+    return { requested: workers };
+  });
+
+  // ---------------------------------------------------------------- roles and skills (user catalog in $STUDIO_HOME/catalog)
+  const agentView = (a: (typeof catalog.agents extends Map<string, infer V> ? V : never)) => ({ ...a, source: catalog.agentSource(a.id) });
+  const skillView = ({ path: _p, ...s }: Skill) => ({ ...s, source: catalog.skillSource(s.name) });
+  const catalogId = (req: FastifyRequest) => (req.params as { id: string }).id;
+  const CATALOG_BODY = { bodyLimit: 256 * 1024 };
+  app.get("/api/catalog/meta", async () => ({ capabilities: WORKER_CAPABILITIES, providers: BUILTIN_PROVIDERS, adapters: ["generic", "nodejs", "react", "react-native", "python", "dotnet", "unity", "unreal", "blender"], categories: ["management", "engineering", "quality", "custom"] }));
+  app.get("/api/agents", async () => [...catalog.agents.values()].map(agentView));
+  app.post("/api/agents", CATALOG_BODY, async (req, reply) => {
+    const body = z.object({ id: z.string() }).passthrough().parse(req.body);
+    const def = catalog.saveAgent(body.id, body, { create: true });
+    store.audit({ actor: "admin", action: "catalog.role.create", detail: def.id });
+    return reply.code(201).send(agentView(def));
+  });
+  app.put("/api/agents/:id", CATALOG_BODY, async (req) => {
+    const id = catalogId(req);
+    const before = catalog.agentSource(id);
+    const def = catalog.saveAgent(id, z.record(z.string(), z.unknown()).parse(req.body));
+    store.audit({ actor: "admin", action: before === "builtin" && catalog.agentSource(id) === "overridden" ? "catalog.role.override" : "catalog.role.update", detail: id });
+    return agentView(def);
+  });
+  app.delete("/api/agents/:id", async (req) => {
+    const id = catalogId(req);
+    const now = catalog.deleteAgent(id);
+    store.audit({ actor: "admin", action: now === "builtin" ? "catalog.role.reset" : "catalog.role.delete", detail: id });
+    return { ok: true, id, source: now };
+  });
+  app.get("/api/skills", async () => [...catalog.skills.values()].map(skillView));
+  app.post("/api/skills", CATALOG_BODY, async (req, reply) => {
+    const { id, ...rest } = z.object({ id: z.string() }).passthrough().parse(req.body);
+    const s = catalog.saveSkill(id, rest, { create: true });
+    store.audit({ actor: "admin", action: "catalog.skill.create", detail: id });
+    return reply.code(201).send(skillView(s));
+  });
+  app.put("/api/skills/:id", CATALOG_BODY, async (req) => {
+    const id = catalogId(req);
+    const s = catalog.saveSkill(id, req.body);
+    store.audit({ actor: "admin", action: catalog.skillSource(id) === "overridden" ? "catalog.skill.override" : "catalog.skill.update", detail: id });
+    return skillView(s);
+  });
+  app.delete("/api/skills/:id", async (req) => {
+    const id = catalogId(req);
+    const now = catalog.deleteSkill(id);
+    store.audit({ actor: "admin", action: now === "builtin" ? "catalog.skill.reset" : "catalog.skill.delete", detail: id });
+    return { ok: true, id, source: now };
+  });
   const WF_ORDER = ["standard", "prototype", "thorough", "game"];
   const wfRank = (id: string) => (WF_ORDER.includes(id) ? WF_ORDER.indexOf(id) : WF_ORDER.length);
   app.get("/api/workflows", async () =>

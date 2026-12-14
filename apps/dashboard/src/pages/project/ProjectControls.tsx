@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { Ban, Download, GitBranchPlus, Loader2, Pause, Play, RotateCcw, Settings2, Trash2 } from "lucide-react";
+import { Ban, CheckCheck, Download, GitBranchPlus, Loader2, Pause, Play, RotateCcw, Settings2, Trash2 } from "lucide-react";
 import { api, downloadAuthenticated } from "@/lib/api";
 import { useAction } from "@/lib/queries";
 import { KNOWN_PROVIDERS, type ProjectSummary } from "@/lib/types";
@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { FieldHint, Input, Label, Textarea } from "@/components/ui/input";
 import { Tooltip } from "@/components/ui/tooltip";
+import { Switch } from "@/components/ui/switch";
 import { ProviderOrderEditor } from "@/components/shared/ProviderOrderEditor";
 
 export function ProjectControls({ project: p }: { project: ProjectSummary }) {
@@ -46,6 +47,8 @@ export function ProjectControls({ project: p }: { project: ProjectSummary }) {
     }
   };
 
+  const approve = useAction({ fn: () => api.post(`/api/projects/${p.id}/approve-delivery`), success: "Delivery approved: the main branch will be updated", invalidate: key });
+  const awaitingApproval = p.phase === "DELIVERY" && Boolean(p.counters?.awaitingDeliveryApproval) && !p.counters?.deliveryApprovedAt;
   const busy = start.isPending || pause.isPending || resume.isPending;
   const finished = p.status === "completed" || p.status === "cancelled";
 
@@ -60,6 +63,13 @@ export function ProjectControls({ project: p }: { project: ProjectSummary }) {
         <Tooltip content="Stops new tasks from starting; running executions finish safely.">
           <Button size="sm" variant="secondary" onClick={() => pause.mutate()} disabled={busy}>
             {pause.isPending ? <Loader2 className="animate-spin" /> : <Pause />} Pause
+          </Button>
+        </Tooltip>
+      )}
+      {awaitingApproval && (
+        <Tooltip content="The work is on studio/integration; approving lets delivery update the main branch.">
+          <Button size="sm" variant="success" onClick={() => approve.mutate()} disabled={approve.isPending}>
+            {approve.isPending ? <Loader2 className="animate-spin" /> : <CheckCheck />} Approve delivery
           </Button>
         </Tooltip>
       )}
@@ -171,8 +181,10 @@ function SettingsDialog({ project: p, onClose }: { project: ProjectSummary; onCl
   const [disabled, setDisabled] = useState<string[]>(s.disabledProviders ?? []);
   const [parallel, setParallel] = useState(s.maxParallelTasks);
   const [maxTasks, setMaxTasks] = useState(s.autonomy.maxTasks);
+  const [approval, setApproval] = useState(Boolean(s.deliveryRequiresApproval));
   const save = useAction({
-    fn: () => api.patch(`/api/projects/${p.id}/settings`, { providerPreferences: order, disabledProviders: disabled, maxParallelTasks: parallel, autonomy: { maxTasks } }),
+    fn: () =>
+      api.patch(`/api/projects/${p.id}/settings`, { providerPreferences: order, disabledProviders: disabled, maxParallelTasks: parallel, autonomy: { maxTasks }, deliveryRequiresApproval: approval }),
     success: "Settings saved - applied to newly scheduled tasks",
     invalidate: [["project", p.id], ["overview"]],
     onSuccess: onClose,
@@ -206,6 +218,13 @@ function SettingsDialog({ project: p, onClose }: { project: ProjectSummary; onCl
             <Input id="max-tasks" type="number" min={1} max={200} value={maxTasks} onChange={(e) => setMaxTasks(Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1))))} className="font-mono" />
             <FieldHint>Caps planner output. After raising it, Resume or Replan a blocked project.</FieldHint>
           </div>
+          <label className="flex items-center justify-between gap-3 rounded-md border border-border-strong px-3 py-2">
+            <span>
+              <span className="block text-[13px]">Approve delivery before main changes</span>
+              <span className="block text-[11px] text-muted">Delivery leaves the main branch unchanged until you click Approve delivery. Studio commits on studio/* branches are internal.</span>
+            </span>
+            <Switch checked={approval} onCheckedChange={setApproval} ariaLabel="Approve delivery before main changes" />
+          </label>
           <div className="rounded-md border border-border bg-[#0a101b] p-3 text-[11.5px] text-muted">
             Autonomy budgets: {s.autonomy.maxTaskAttempts} attempts/task · {s.autonomy.maxReviewCycles} review cycles · {s.autonomy.maxQualityCycles} quality cycles · {s.autonomy.agentTimeoutMinutes} min agent timeout · network {s.autonomy.allowNetworkForAgents ? "allowed" : "blocked"}
           </div>

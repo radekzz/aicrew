@@ -170,3 +170,16 @@ export function extractJsonObject(text: string): Record<string, unknown> | null 
   }
   return null;
 }
+
+/**
+ * Claude Code's own error when `--resume <id>` names a session it cannot find. Only this exact CLI
+ * phrase is recognised (Codex/OpenCode wording is not documented, so they are not matched).
+ */
+export const CLAUDE_RESUME_NOT_FOUND = "No conversation found with session ID";
+
+/**
+ * Marker in a gate summary for failures caused by the worker environment that a later run on the
+ * same worker can succeed (not the code's fault): the engine retries them a few times, never
+ * charging an attempt, instead of blocking the task or sending an agent to "fix" them.
+ */
+export const TRANSIENT_ENVIRONMENT_FAILURE = "transient environment failure";

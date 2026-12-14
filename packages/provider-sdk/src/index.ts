@@ -63,6 +63,22 @@ export interface AgentExecutionResult {
   durationMs: number;
 }
 
+/** Fresh-session reruns only follow a resume failure that happened before the agent did any work. */
+export const RESUME_FAILURE_MAX_MS = 60_000;
+
+function addUsage(a: AgentExecutionResult["usage"], b: AgentExecutionResult["usage"]): AgentExecutionResult["usage"] {
+  if (!a) return b;
+  if (!b) return a;
+  const sum = (x?: number, y?: number) => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0));
+  return {
+    inputTokens: sum(a.inputTokens, b.inputTokens),
+    outputTokens: sum(a.outputTokens, b.outputTokens),
+    cachedInputTokens: sum(a.cachedInputTokens, b.cachedInputTokens),
+    reportedCostUsd: sum(a.reportedCostUsd, b.reportedCostUsd),
+    durationApiMs: sum(a.durationApiMs, b.durationApiMs),
+  };
+}
+
 export interface ProviderUsage {
   executions: number;
   succeeded: number;
@@ -117,6 +133,24 @@ export function classifyProviderError(text: string, exitCode: number | null): { 
   if (/timed out|timeout/.test(t)) return { failureClass: "timeout", retryAfterMs: null };
   if (exitCode === 130 || exitCode === 143) return { failureClass: "cancelled", retryAfterMs: null };
   return { failureClass: "provider_failure", retryAfterMs: null };
+}
+
+/**
+ * Runs a request; when it asked to resume a session the CLI cannot find, runs it once more in a
+ * fresh session (the studio's prompts are always complete, so nothing depends on the old session).
+ */
+export async function runWithFreshSessionFallback(
+  req: AgentExecutionRequest,
+  run: (r: AgentExecutionRequest) => Promise<AgentExecutionResult>,
+): Promise<AgentExecutionResult> {
+  const first = await run(req);
+  // Only the provider's explicit classification counts (set from the CLI's own error, before any tool use).
+  if (first.failureClass !== "session_not_found" || !req.resumeSessionId || req.signal?.aborted) return first;
+  const remaining = req.timeoutMs - first.durationMs;
+  if (remaining < 5_000) return first;
+  req.onEvent?.({ stream: "system", text: `resume failed (session ${req.resumeSessionId} not found), starting a fresh session` });
+  const fresh = await run({ ...req, resumeSessionId: null, timeoutMs: remaining });
+  return { ...fresh, usage: addUsage(first.usage, fresh.usage), durationMs: first.durationMs + fresh.durationMs };
 }
 
 /** Provider failures that should route the task elsewhere instead of counting as an attempt. */

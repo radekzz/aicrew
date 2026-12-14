@@ -51,8 +51,8 @@ Every loop has a limit; when it is reached the task or project becomes **BLOCKED
 | Project → Memory / Docs | Requirements, architecture, decisions, known issues, final report, retrospective |
 | Project → Settings | Change autonomy limits, parallelism, providers, commands while the project runs |
 | Workers | Capabilities, CPU/memory/disk/battery, providers per worker, running tasks; change worker concurrency limits |
-| Providers | Availability and login state per worker, cooldowns after rate limits, success statistics |
-| Agents & skills | Available roles and skills; lessons proposed by retrospectives (accept/reject) |
+| Providers | Installed / signed in / available per worker with detection time, Re-detect, how to connect each provider, optional provider settings, cooldowns after rate limits, success statistics |
+| Agents & skills | Create, edit, duplicate, customize, reset and delete roles and skills; lessons proposed by retrospectives (accept/reject) |
 | System | Control-plane memory and CPU, database size, sandbox status, audit log |
 
 The dashboard updates live over a WebSocket.
@@ -62,6 +62,8 @@ The dashboard updates live over a WebSocket.
 - **Pause / Resume** - pausing stops leasing new tasks; running agent sessions finish. Resuming a BLOCKED project resets its cycle counters and retries blocked tasks.
 - **Cancel** - cancels all open tasks and running executions.
 - **Replan** - asks the planner for a new plan of all remaining work (e.g. after you changed requirements or settings). When the new plan is applied, every unfinished task is cancelled (running agents are stopped) and replaced by the new tasks; completed tasks are kept and their keys cannot be reused, and work already approved by review that is being merged also finishes normally. Running tasks that will be replaced are stopped as soon as you request the replan; if the replan then fails or is cancelled, the project blocks with a reason and you can replan again. While planning runs, no other task of the project starts (except the integration of approved work).
+- **Approve delivery** - shown when the project's setting *Approve delivery before main changes* (`deliveryRequiresApproval`, wizard and Settings dialog) is on and delivery is ready: until you approve, the finished work stays on `studio/integration` and `main` is unchanged. The analysis switches this on by itself when the assignment says e.g. "don't commit until I say". The studio's own commits on `studio/*` branches are always allowed: they are its working mechanics, not your history.
+- **Needs your decision** - when an agent cannot resolve something without you (e.g. contradicting requirements), the task blocks with the question instead of retrying. Adjust the task's acceptance criteria (`PATCH /api/tasks/:id`) or the requirements, then Resume.
 - **Retry task / Cancel task** - per task.
 - **Worker limit** - lower or raise how many agents a worker runs in parallel.
 
@@ -91,7 +93,27 @@ How it is protected:
 - Only Claude Code agents get MCP tools (routing prefers Claude Code for projects with connected servers); Codex/OpenCode/Ollama tasks run without them.
 - MCP tools act with the rights of the token you give them (e.g. a GitHub token can push or open issues even from a review task). Use least-privilege tokens.
 
-## 6. Subscriptions and limits
+## 5c. Roles and skills
+
+**Agents & skills** lists the built-in roles (`agents/*.md`) and skills (`skills/<id>/SKILL.md`) of the repository together with your own. Badges show the source: *built-in*, *custom* (yours) or *customized* (a built-in you changed).
+
+- **New role / New skill** creates your own entry; **Duplicate** starts from an existing one.
+- **Edit** on a built-in creates a customized copy with the same id that replaces it from the next task; **Reset** deletes your copy and the built-in applies again. Built-ins cannot be deleted; your own entries can.
+- A role has the form fields of its front matter (name, category, responsibilities, skills, allowed tools, required capabilities, preferred providers, complexity, retry policy) and its instructions as markdown. A skill has a description, triggers, adapters, roles and a markdown body. Invalid input is rejected with the reason.
+- Your entries are stored in `$STUDIO_HOME/catalog/agents/<id>.md` and `$STUDIO_HOME/catalog/skills/<id>/SKILL.md` (files mode 600, folders 700), never in the repository, so a `git pull` neither overwrites nor conflicts with them. Ids are lower-case letters, digits and `-`. The agents' output contract is fixed by the studio and does not depend on the role text.
+- Changes apply to tasks started afterwards; running tasks keep what they started with.
+
+## 6. Providers and subscriptions
+
+Providers are **detected automatically**: every worker checks which CLIs are installed and signed in when it starts, every 3 minutes, and when you press **Re-detect** on the Providers page (all workers or one; the result arrives with the worker's next heartbeat, within about 10 seconds). Every available provider is used without configuration. The Providers page shows per worker how many providers are installed, signed in and available, and when they were last detected; the *Connect your providers* card lists the install and sign-in commands to run yourself on the worker machine (the studio never runs a login or touches credentials). Until at least one provider is available on an online worker, every dashboard page shows a banner pointing there.
+
+*Provider settings (optional)* on the same page are overrides for this installation, stored in `config.json`:
+- **Enabled** switch: a disabled provider is never used, whatever a project prefers.
+- **Order**: the default order for projects that kept the default provider preference; a project with its own order in its settings keeps it.
+- **Default model** per provider: passed to the CLI as a separate `--model`/`-m` argument; empty = the CLI's own default. A project's `modelOverrides` for a role or task type still wins. Model ids may contain only letters, digits and `. _ : / @ + -`.
+- **Ollama host** and **Ollama model per role**. The host is used by workers that read this `config.json` (the local worker; remote workers use their own), picked up on the next re-detect; `OLLAMA_HOST` in a worker's environment wins.
+
+### Subscriptions and limits
 
 The studio uses your Claude and ChatGPT subscriptions through the official CLIs. When a provider reports a usage limit, it is put into a cooldown (until the reported reset time when known) and work continues on another provider or waits. Paid API keys are never used. To save quota use the `prototype` workflow, lower `maxTasks`, or install Ollama: light structured tasks (e.g. documentation summaries) are then routed to a local model automatically; `modelOverrides` picks the model per role or task type (`{"documentation-engineer":"ollama:qwen2.5-coder:7b"}`, `{"review":"codex:gpt-5-codex"}`), applied when that provider is selected.
 

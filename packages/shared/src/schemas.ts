@@ -108,6 +108,8 @@ export const FAILURE_CLASSES = [
   "test_defect",
   "timeout",
   "cancelled",
+  /** The CLI could not find the session it was asked to resume (never a provider outage). */
+  "session_not_found",
   "unknown",
 ] as const;
 export const FailureClass = z.enum(FAILURE_CLASSES);
@@ -199,6 +201,11 @@ export const ProjectSettings = z.object({
   mcpServers: z.array(z.string()).optional(),
   /** Model per role (e.g. {"documentation":"ollama:qwen2.5-coder:7b"}). */
   modelOverrides: z.record(z.string(), z.string()).default({}),
+  /**
+   * When true, delivery never updates the user's main branch on its own: the project waits in
+   * "awaiting delivery approval" until POST /api/projects/:id/approve-delivery.
+   */
+  deliveryRequiresApproval: z.boolean().default(false),
 });
 export type ProjectSettings = z.infer<typeof ProjectSettings>;
 
@@ -288,6 +295,8 @@ export const ProviderStatus = z.object({
   reason: z.string().optional(),
   models: z.array(z.string()).optional(),
   cooldownUntil: z.number().optional(),
+  /** When the worker last checked this provider (ms epoch). */
+  checkedAt: z.number().optional(),
   /** Routing-relevant capabilities reported by the provider implementation. */
   traits: z
     .object({ codeEditing: z.boolean(), structured: z.boolean(), maxComplexity: z.number().int().min(1).max(3), vision: z.boolean() })

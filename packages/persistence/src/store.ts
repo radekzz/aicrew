@@ -29,6 +29,10 @@ export interface ProjectCounters {
   /** Cycle numbers at the last resume from BLOCKED: budgets count from here. */
   qualityBase?: number;
   acceptanceBase?: number;
+  /** Time delivery started waiting for the user's approval (settings.deliveryRequiresApproval). */
+  awaitingDeliveryApproval?: number;
+  /** Time the user approved delivery. */
+  deliveryApprovedAt?: number;
 }
 
 export interface Project {

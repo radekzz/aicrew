@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger, Segmented } from "@/components/ui/tabs";
 import { PageHeader } from "@/components/shared/PageHeader";
+import { NewButton, RoleActions, RoleEditor, SkillActions, SkillEditor, SourceBadge, type RoleEditMode, type SkillEditMode } from "./agents/CatalogEditor";
 
 const CATEGORY_ORDER = ["management", "engineering", "quality", "custom"];
 
@@ -22,7 +23,7 @@ export default function AgentsPage() {
   const proposed = (lessons.data ?? []).filter((l) => l.status === "proposed").length;
   return (
     <div className="mx-auto max-w-[1600px] p-6">
-      <PageHeader title="Agents & skills" icon={<Bot />} description="Role catalog loaded from agents/*.md, reusable skills from skills/*/SKILL.md, and lessons learned from past projects." />
+      <PageHeader title="Agents & skills" icon={<Bot />} description="Built-in roles (agents/*.md) and skills (skills/*/SKILL.md) plus your own: create, customize, duplicate or reset them here. Your changes are stored in the studio home, never in the repository." />
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="mb-4 border-b border-border">
           <TabsTrigger value="roles"><Bot /> Roles <span className="font-mono text-[10px] text-subtle">{agents.data?.length ?? ""}</span></TabsTrigger>
@@ -43,6 +44,7 @@ function Roles() {
   const { data, isLoading, error, refetch } = useAgents();
   const [q, setQ] = useState("");
   const [open, setOpen] = useState<string | null>(null);
+  const [editing, setEditing] = useState<RoleEditMode | null>(null);
   const groups = useMemo(() => {
     const s = q.trim().toLowerCase();
     const list = (data ?? []).filter((a) => !s || [a.id, a.role, ...a.skills, ...a.responsibilities].some((x) => x.toLowerCase().includes(s)));
@@ -54,7 +56,11 @@ function Roles() {
   if (isLoading) return <div className="grid grid-cols-3 gap-3">{Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="h-40" />)}</div>;
   return (
     <div>
-      <SearchBox value={q} onChange={setQ} placeholder="Search roles, skills, responsibilities…" />
+      <div className="flex items-start justify-between gap-3">
+        <SearchBox value={q} onChange={setQ} placeholder="Search roles, skills, responsibilities…" />
+        <NewButton label="New role" onClick={() => setEditing({ kind: "create" })} />
+      </div>
+      {editing && <RoleEditor mode={editing} onClose={() => setEditing(null)} />}
       {!groups.length && <EmptyState compact title="No roles match" />}
       {groups.map(([cat, list]) => (
         <section key={cat} className="mb-6">
@@ -67,7 +73,10 @@ function Roles() {
                     <div className="text-[13.5px] font-semibold">{a.role}</div>
                     <div className="font-mono text-[10.5px] text-subtle">{a.id} · v{a.version}</div>
                   </div>
-                  <Badge tone={a.complexity === "complex" ? "violet" : a.complexity === "light" ? "slate" : "blue"}>{a.complexity}</Badge>
+                  <div className="flex items-center gap-1">
+                    <SourceBadge source={a.source} />
+                    <Badge tone={a.complexity === "complex" ? "violet" : a.complexity === "light" ? "slate" : "blue"}>{a.complexity}</Badge>
+                  </div>
                 </div>
                 <ul className="mt-2 flex-1 space-y-0.5 text-[12px] text-muted">
                   {a.responsibilities.slice(0, open === a.id ? 50 : 3).map((r, i) => (
@@ -86,6 +95,9 @@ function Roles() {
                   <Row label="Retry">
                     <span className="text-muted">{a.retryPolicy.maxAttempts} attempts · backoff {a.retryPolicy.backoffSeconds}s ×{a.retryPolicy.backoffMultiplier}</span>
                   </Row>
+                </div>
+                <div className="mt-2 flex justify-end border-t border-border/70 pt-2">
+                  <RoleActions role={a} onEdit={() => setEditing({ kind: "edit", role: a })} onDuplicate={() => setEditing({ kind: "create", from: a })} />
                 </div>
               </Card>
             ))}
@@ -118,12 +130,17 @@ function Skills() {
   const { data, isLoading, error, refetch } = useSkills();
   const [q, setQ] = useState("");
   const [open, setOpen] = useState<string | null>(null);
+  const [editing, setEditing] = useState<SkillEditMode | null>(null);
   const list = (data ?? []).filter((s) => !q.trim() || [s.name, s.description, ...s.triggers].some((x) => x.toLowerCase().includes(q.trim().toLowerCase())));
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
   if (isLoading) return <Skeleton className="h-96" />;
   return (
     <div>
-      <SearchBox value={q} onChange={setQ} placeholder="Search skills or triggers…" />
+      <div className="flex items-start justify-between gap-3">
+        <SearchBox value={q} onChange={setQ} placeholder="Search skills or triggers…" />
+        <NewButton label="New skill" onClick={() => setEditing({ kind: "create" })} />
+      </div>
+      {editing && <SkillEditor mode={editing} onClose={() => setEditing(null)} />}
       <Card>
         {list.length ? (
           <div className="divide-y divide-border/70">
@@ -131,7 +148,7 @@ function Skills() {
               <div key={s.name}>
                 <button type="button" onClick={() => setOpen(open === s.name ? null : s.name)} aria-expanded={open === s.name} className="flex w-full items-start gap-4 px-4 py-3 text-left hover:bg-surface-2/40 cursor-pointer">
                   <div className="w-56 shrink-0">
-                    <div className="font-mono text-[12.5px] font-medium">{s.name}</div>
+                    <div className="flex items-center gap-1.5 font-mono text-[12.5px] font-medium">{s.name} <SourceBadge source={s.source} /></div>
                     <div className="text-[10.5px] text-subtle">v{s.version} · {s.hash.slice(0, 8)}</div>
                   </div>
                   <div className="min-w-0 flex-1">
@@ -148,7 +165,12 @@ function Skills() {
                   </div>
                 </button>
                 {open === s.name && (
-                  <pre className="mx-4 mb-3 max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-[#0a101b] p-3 font-mono text-[11px] text-muted">{s.body}</pre>
+                  <div className="mx-4 mb-3">
+                    <div className="mb-1.5 flex justify-end">
+                      <SkillActions skill={s} onEdit={() => setEditing({ kind: "edit", skill: s })} onDuplicate={() => setEditing({ kind: "create", from: s })} />
+                    </div>
+                    <pre className="max-h-96 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-[#0a101b] p-3 font-mono text-[11px] text-muted">{s.body}</pre>
+                  </div>
                 )}
               </div>
             ))}

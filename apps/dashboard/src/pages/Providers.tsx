@@ -1,7 +1,8 @@
 import { Check, Clock, Cpu, Info, Minus, X } from "lucide-react";
 import { useProviders } from "@/lib/queries";
 import { KNOWN_PROVIDERS, type ProviderStatus } from "@/lib/types";
-import { cn, formatDuration, formatNumber, pct, useNow } from "@/lib/utils";
+import { cn, formatAgo, formatDuration, formatNumber, pct, useNow } from "@/lib/utils";
+import { ConnectHintsCard, ProviderSettingsCard, RedetectButton } from "./providers/ProviderSettingsCard";
 import { Card, CardHeader } from "@/components/ui/card";
 import { StatusBadge } from "@/components/ui/badge";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/misc";
@@ -19,7 +20,7 @@ export default function ProvidersPage() {
 
   return (
     <div className="mx-auto max-w-[1600px] space-y-4 p-6">
-      <PageHeader title="Providers" icon={<Cpu />} description="AI coding CLIs available on each worker. Routing follows each project's preference order and falls back automatically on rate limits or failures." />
+      <PageHeader title="Providers" icon={<Cpu />} description="AI coding CLIs detected automatically on each worker (at start, every few minutes and on Re-detect). Routing follows each project's preference order and falls back automatically on rate limits or failures." />
 
       <div className="flex gap-2.5 rounded-lg border border-sky-500/25 bg-sky-500/6 px-4 py-3 text-[12.5px] text-sky-100/90">
         <Info className="mt-0.5 size-4 shrink-0 text-sky-300" />
@@ -29,7 +30,7 @@ export default function ProvidersPage() {
       </div>
 
       <Card>
-        <CardHeader title="Availability matrix" description="Worker × provider, as reported by the latest heartbeat" />
+        <CardHeader title="Availability matrix" description="Worker × provider: installed, signed in and available, as detected by each worker" actions={data?.workers.length ? <RedetectButton /> : undefined} />
         {isLoading ? (
           <div className="p-4"><Skeleton className="h-32" /></div>
         ) : data?.workers.length ? (
@@ -50,7 +51,9 @@ export default function ProvidersPage() {
                       <div className="flex items-center gap-2">
                         <span className="font-mono text-[12px]">{w.workerId}</span>
                         <StatusBadge status={w.status} />
+                        {w.status !== "offline" && <RedetectButton workerId={w.workerId} size="xs" />}
                       </div>
+                      <DetectionSummary providers={w.providers} now={now} />
                     </td>
                     {providerIds.map((pid) => {
                       const p = w.providers.find((x) => x.id === pid);
@@ -76,6 +79,11 @@ export default function ProvidersPage() {
           <EmptyState compact icon={<Cpu />} title="No workers registered" description="Provider availability is detected by workers when they start." />
         )}
       </Card>
+
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <ConnectHintsCard />
+        <ProviderSettingsCard />
+      </div>
 
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_420px]">
         <Card>
@@ -155,6 +163,20 @@ export default function ProvidersPage() {
           )}
         </Card>
       </div>
+    </div>
+  );
+}
+
+function DetectionSummary({ providers, now }: { providers: ProviderStatus[]; now: number }) {
+  const checked = Math.max(0, ...providers.map((p) => p.checkedAt ?? 0));
+  const installed = providers.filter((p) => p.installed).length;
+  const signedIn = providers.filter((p) => p.authenticated === "yes").length;
+  const available = providers.filter((p) => p.available).length;
+  return (
+    <div className="mt-0.5 text-[10.5px] text-subtle">
+      {installed} installed · {signedIn} signed in · <span className={available ? "text-emerald-300/80" : "text-amber-300/90"}>{available} available</span>
+      {" · "}
+      {checked ? `detected ${formatAgo(checked, now)}` : "detection time not reported"}
     </div>
   );
 }

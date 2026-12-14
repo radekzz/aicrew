@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import {
   classifyProviderError,
+  runWithFreshSessionFallback,
   commandVersion,
   JsonLineParser,
   spawnCli,
@@ -79,7 +80,12 @@ export class OpenCodeProvider implements AIProvider {
     return { installed: true, version, authenticated: authed ? "yes" : "unknown", available: authed, reason: authed ? "credentials configured (operator confirmed subscription)" : "not logged in" };
   }
 
-  async execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+  /** Runs the request; a resume of a session the CLI cannot find is repeated once in a fresh session. */
+  execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+    return runWithFreshSessionFallback(req, (r) => this.executeOnce(r));
+  }
+
+  private async executeOnce(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
     const started = Date.now();
     this.stats.executions++;
     const instructions = req.outputSchema

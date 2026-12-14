@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import {
   isStudioVerifiedAdapter,
+  isValidModelId,
   truncateMiddle,
   type ArtifactRef,
   type CommandOutcome,
@@ -19,10 +20,11 @@ import {
   ensureTaskWorktree,
   fastForwardMain,
   fetchBranch,
-  hasConflictMarkers,
+  conflictMarkerFiles,
   headSha,
   INTEGRATION_BRANCH,
   mergeIntegrationIntoTask,
+  syncTaskBranchWithBase,
   mergeIntoIntegration,
   prepareRepository,
   pushBranch,
@@ -208,10 +210,22 @@ async function deliver(lease: LeasedTask, deps: ExecutorDeps): Promise<Completio
   const adapter = await deps.adapters.resolve(l.integrationPath, lease.project.adapter);
   const ctx = adapterCtx(lease, deps, l.integrationPath, commands, "delivery");
   const artifacts = await adapter.collectArtifacts(ctx).catch(() => [] as ArtifactRef[]);
-  const ff = lease.project.repoOrigin === "new" ? await fastForwardMain(l) : false;
+  // The user asked to approve changes to main first: leave main untouched until they do.
+  const held = lease.project.repoOrigin === "new" && lease.task.input.holdMain === true;
+  const ff = lease.project.repoOrigin === "new" && !held ? await fastForwardMain(l) : false;
   const head = await headSha(l.integrationPath);
-  deps.log("system", ff ? "main fast-forwarded to the integration branch" : "integration branch left for the user to merge (existing repository)");
-  return { ...base(), summary: `delivered ${head?.slice(0, 10)}`, output: { fastForwarded: ff, head, repoPath: l.repoPath, integrationPath: l.integrationPath }, artifacts, commands, commit: head };
+  deps.log(
+    "system",
+    held ? "main left unchanged: delivery waits for the user's approval" : ff ? "main fast-forwarded to the integration branch" : "integration branch left for the user to merge (existing repository)",
+  );
+  return {
+    ...base(),
+    summary: `delivered ${head?.slice(0, 10)}${held ? " (main unchanged, awaiting approval)" : ""}`,
+    output: { fastForwarded: ff, heldForApproval: held, head, repoPath: l.repoPath, integrationPath: l.integrationPath },
+    artifacts,
+    commands,
+    commit: head,
+  };
 }
 
 function toGate(gate: GateResult["gate"], r: CommandResult): GateResult {
@@ -372,20 +386,44 @@ async function agentTask(lease: LeasedTask, deps: ExecutorDeps): Promise<Complet
     deps.log("system", `${wt.created ? "created" : "reusing"} worktree ${wt.path} on ${wt.branch}`);
   }
 
+  // A reused branch of a task's own work must start from the current base, not from the state when
+  // it was first created (e.g. before the scaffold was integrated). Review, integration and repairs
+  // of a reviewed target (input.targetTaskId) keep their branch exactly as it is.
+  let baseNote = "";
+  if (a.mode === "code" && ["implement", "docs", "repair"].includes(t.type) && !t.input.targetTaskId) {
+    const baseBranch = t.baseBranch ?? INTEGRATION_BRANCH;
+    const s = await syncTaskBranchWithBase(cwd, l.repoPath, baseBranch);
+    if (s.action !== "up-to-date") {
+      deps.log(
+        "system",
+        s.action === "fast-forwarded"
+          ? `task branch had no commits of its own and was behind ${baseBranch}: reset to it${s.abandonedRef ? `; uncommitted leftovers of an earlier attempt saved to ${s.abandonedRef}` : ""}`
+          : s.action === "merged"
+            ? `task branch was behind ${baseBranch}: merged it in (${s.ownCommits} commit(s) of its own kept)`
+            : `merge of ${baseBranch} into the task branch has unresolved conflicts in ${s.conflicts.join(", ")}`,
+      );
+    }
+    if (s.action === "conflict") {
+      baseNote = `\n\nNOTE: the studio merged the current ${baseBranch} branch into your task branch before you started, and it left conflict markers in: ${s.conflicts.join(", ")}. Resolve them first (keep both sides' intended behaviour), then do your task. Do not run git merge/rebase/reset yourself.`;
+    } else if (s.abandonedRef) {
+      baseNote = `\n\nNOTE: uncommitted files left by an interrupted earlier attempt were saved to ${s.abandonedRef} and removed; your branch now starts from the current ${baseBranch}. Redo the work in this tree.`;
+    }
+  }
+
   // Conflict resolution: bring the integration branch in first; may be clean.
   if (t.type === "conflict") {
     const m = await mergeIntegrationIntoTask(cwd, l.repoPath);
     if (m.clean) {
       const sha = await headSha(cwd);
       deps.log("system", "integration branch merged cleanly into the task branch; no agent needed");
-      return { ...base(), summary: "merged cleanly", commit: sha, output: { summary: "Integration branch merged without conflicts", filesChanged: [], testsAdded: [], incomplete: [], rootCause: null, notes: "", verificationPending: [] } };
+      return { ...base(), summary: "merged cleanly", commit: sha, output: { summary: "Integration branch merged without conflicts", filesChanged: [], testsAdded: [], incomplete: [], rootCause: null, notes: "", verificationPending: [], needsUserDecision: [] } };
     }
     deps.log("system", `conflicts: ${m.conflicts.join(", ")}`);
   }
 
   const runtime = await buildRuntimeContext(lease, cwd);
   // Function replacement: repository text may contain `$&`, `$'` etc. which a string replacement would expand.
-  const prompt = a.prompt.replace(RUNTIME_CONTEXT_MARKER, () => runtime.text);
+  const prompt = a.prompt.replace(RUNTIME_CONTEXT_MARKER, () => runtime.text) + baseNote;
   const mcp = resolveMcp(a.mcpServers ?? [], provider.supportsMcp === true, deps);
   deps.log("system", `running ${provider.name} (${a.mode}) in ${cwd}${mcp.length ? ` with MCP: ${mcp.map((m) => m.name).join(", ")}` : ""}`);
   const res = await provider.execute({
@@ -395,7 +433,8 @@ async function agentTask(lease: LeasedTask, deps: ExecutorDeps): Promise<Complet
     systemPrompt: a.systemPrompt,
     prompt,
     outputSchema: a.outputSchema,
-    model: a.model,
+    // Becomes a CLI argument: only well-formed model ids pass (defence in depth; the control plane validates too).
+    model: isValidModelId(a.model) ? a.model : null,
     timeoutMs: a.timeoutMs,
     allowNetwork: a.allowNetwork,
     resumeSessionId: a.resumeSessionId,
@@ -412,10 +451,11 @@ async function agentTask(lease: LeasedTask, deps: ExecutorDeps): Promise<Complet
     return { ...base(), ...common, output: res.output, summary: truncateMiddle(res.text, 2000) };
   }
 
-  // Code tasks: commit, then validate independently of the agent's claims.
-  if (t.type === "conflict") {
-    const markers = await hasConflictMarkers(cwd);
-    if (markers.length) return fail("integration_conflict", `conflict markers remain in: ${markers.join(", ")}`, common);
+  // Code tasks: commit, then validate independently of the agent's claims. Nothing with conflict
+  // markers is ever committed (an unresolved merge stays in progress for the next attempt).
+  const markers = await conflictMarkerFiles(cwd, t.baseBranch ?? INTEGRATION_BRANCH);
+  if (markers.length) {
+    return fail(t.type === "conflict" ? "integration_conflict" : "implementation_bug", `conflict markers remain in: ${markers.join(", ")}. Resolve every conflict block before finishing.`, common);
   }
   const report = (res.output ?? {}) as Record<string, unknown>;
   const sha = await commitAll(cwd, `${t.type === "repair" ? "fix" : t.type === "docs" ? "docs" : "feat"}(${key}): ${t.title}`.slice(0, 200), l.repoPath);

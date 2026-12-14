@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, relative } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { z } from "zod";
 import { AgentDefinition, sha1 } from "@aicrew/shared";
 
 export interface Skill {
@@ -25,6 +26,28 @@ export function parseFrontMatter(text: string): { data: Record<string, unknown>;
   if (!m) return { data: {}, body: text };
   return { data: (parseYaml(m[1]) as Record<string, unknown>) ?? {}, body: m[2] };
 }
+
+/** Serialises YAML front matter + Markdown body (inverse of parseFrontMatter). */
+export function renderFrontMatter(data: Record<string, unknown>, body: string): string {
+  return `---\n${stringifyYaml(data, { lineWidth: 0 }).trimEnd()}\n---\n\n${body.trim()}\n`;
+}
+
+/** Ids of user-defined roles and skills: also their file/folder names, so no path characters. */
+export const CATALOG_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ShortList = z.array(z.string().trim().min(1).max(80)).max(50);
+
+/** A skill as edited in the dashboard (stored as $STUDIO_HOME/catalog/skills/<name>/SKILL.md). */
+export const SkillInput = z
+  .object({
+    description: z.string().max(500).default(""),
+    version: z.string().trim().min(1).max(20).default("1"),
+    triggers: ShortList.default([]),
+    adapters: ShortList.default([]),
+    roles: ShortList.default([]),
+    body: z.string().trim().min(1, "the skill needs instructions").max(64_000),
+  })
+  .strict();
+export type SkillInput = z.infer<typeof SkillInput>;
 
 function walkMarkdown(dir: string): string[] {
   if (!existsSync(dir)) return [];

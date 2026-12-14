@@ -22,7 +22,11 @@ import {
   VisualReviewOutput,
   type AgentDefinition,
   type ExecutionCompletion,
+  NO_PROVIDER_SETTINGS,
   type GateResult,
+  CLAUDE_RESUME_NOT_FOUND,
+  TRANSIENT_ENVIRONMENT_FAILURE,
+  type GlobalProviderSettings,
   type Heartbeat,
   type LeasedTask,
   type OutputSchemaKey,
@@ -37,7 +41,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { selectSkills } from "@aicrew/skills-engine";
 import type { Catalog } from "./catalog.ts";
 import { ProjectMemory } from "./memory.ts";
-import { routeProvider, routingContext } from "./routing.ts";
+import { effectiveProviderPrefs, routeProvider, routingContext } from "./routing.ts";
 import { isEffectiveReplan, keptChain, keptOnReplan, keptTargetIds, systemPrompt, taskPrompt } from "./prompts.ts";
 import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
 import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
@@ -78,6 +82,8 @@ export interface OrchestratorOptions {
   reservedDirs?: string[];
   /** Names of the MCP servers currently connected (enabled) in the studio registry. */
   connectedMcp?: () => string[];
+  /** Installation-wide provider overrides (read on every lease so changes apply without restart). */
+  providerSettings?: () => GlobalProviderSettings;
   log?: (level: "info" | "warn" | "error", msg: string, data?: unknown) => void;
 }
 
@@ -90,6 +96,9 @@ export class Orchestrator {
   private projectsDir: () => string | null;
   private reservedDirs: string[];
   private connectedMcp: () => string[];
+  private providerSettings: () => GlobalProviderSettings;
+  /** Workers asked to re-detect their tools and providers (delivered with the next heartbeat). */
+  private redetectRequests = new Set<string>();
   private log: NonNullable<OrchestratorOptions["log"]>;
   /** executionId -> reason; delivered to workers via heartbeat responses. */
   private cancelRequests = new Map<string, string>();
@@ -104,6 +113,7 @@ export class Orchestrator {
     this.projectsDir = opts.projectsDir ?? (() => null);
     this.reservedDirs = (opts.reservedDirs ?? []).filter(Boolean).map((d) => resolve(d));
     this.connectedMcp = opts.connectedMcp ?? (() => []);
+    this.providerSettings = opts.providerSettings ?? (() => NO_PROVIDER_SETTINGS);
     this.log = opts.log ?? (() => {});
   }
 
@@ -255,6 +265,9 @@ export class Orchestrator {
         qualityBase: p.counters.qualityCycles ?? 0,
         acceptanceBase: p.counters.acceptanceCycles ?? 0,
         fingerprints: {},
+        // A resumed project goes through verification again: its next delivery needs a new approval.
+        awaitingDeliveryApproval: 0,
+        deliveryApprovedAt: 0,
       };
       // Verification phases are re-entered through REPAIR: once the re-queued work is
       // done, advance() starts a fresh quality cycle (and acceptance after it).
@@ -269,12 +282,57 @@ export class Orchestrator {
           continue;
         }
         // PENDING, not READY: advance() promotes it only once its dependencies are satisfied.
-        this.store.updateTask(t.id, { status: "PENDING", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
+        this.store.updateTask(t.id, {
+          status: "PENDING",
+          attempts: 0,
+          reviewCycles: 0,
+          blockedReason: null,
+          notBefore: 0,
+          lastFingerprint: null,
+          ...(t.input.decisionNeeded ? { input: { ...t.input, decisionNeeded: null } } : {}),
+        });
       }
       this.store.addEvent({ projectId: id, type: "project.retried", level: "decision", message: "Project resumed from blocked state; blocked tasks re-queued with fresh budgets" });
     }
     this.advance(id);
     return this.store.getProject(id)!;
+  }
+
+  /**
+   * Approves a delivery that waits for the user (settings.deliveryRequiresApproval): a new delivery
+   * task updates the main branch, then the project completes.
+   */
+  approveDelivery(id: string): Project {
+    const p = this.mustProject(id);
+    if (p.phase !== "DELIVERY" || !p.counters.awaitingDeliveryApproval || p.counters.deliveryApprovedAt) {
+      throw Object.assign(new Error("This project is not waiting for delivery approval"), { statusCode: 409 });
+    }
+    const held = this.store.listTasks(id).filter((t) => t.type === "deliver" && t.status === "COMPLETED").pop();
+    this.store.updateProject(id, { counters: { ...p.counters, awaitingDeliveryApproval: 0, deliveryApprovedAt: Date.now() } });
+    this.addTask(this.mustProject(id), {
+      key: `${held?.key ?? "deliver"}-approved`,
+      type: "deliver",
+      title: "Approved delivery: update the main branch",
+      priority: 95,
+      cycle: held?.cycle ?? 0,
+    });
+    this.store.addEvent({ projectId: id, type: "delivery.approved", level: "decision", message: "Delivery approved by the user: the main branch will be updated" });
+    this.advance(id);
+    return this.store.getProject(id)!;
+  }
+
+  /** Edits a task's acceptance criteria (admin). Running tasks cannot be changed. */
+  updateTaskCriteria(taskId: string, acceptanceCriteria: string[]): Task {
+    const t = this.mustTask(taskId);
+    if (t.leaseExecutionId || t.status === "RUNNING" || t.status === "QUEUED") throw Object.assign(new Error("A running task cannot be changed; pause or wait for it"), { statusCode: 409 });
+    if (t.status === "COMPLETED" || t.status === "CANCELLED") throw Object.assign(new Error(`Task is ${t.status}`), { statusCode: 409 });
+    const updated = this.store.updateTask(t.id, { acceptanceCriteria });
+    // A review of this task that has not started yet checks against the new criteria too.
+    for (const r of this.store.listTasks(t.projectId)) {
+      if (r.type === "review" && r.input.targetTaskId === t.id && (r.status === "PENDING" || r.status === "READY")) this.store.updateTask(r.id, { acceptanceCriteria });
+    }
+    this.store.addEvent({ projectId: t.projectId, taskId: t.id, type: "task.updated", level: "decision", message: `${t.key}: acceptance criteria edited (${acceptanceCriteria.length})` });
+    return updated;
   }
 
   cancelProject(id: string): Project {
@@ -382,7 +440,15 @@ export class Orchestrator {
     }
     const p = this.mustProject(t.projectId);
     if (p.status === "blocked" || p.status === "cancelled") this.store.updateProject(p.id, { status: "running", blocker: null });
-    const updated = this.store.updateTask(taskId, { status: "PENDING", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
+    const updated = this.store.updateTask(taskId, {
+      status: "PENDING",
+      attempts: 0,
+      reviewCycles: 0,
+      blockedReason: null,
+      notBefore: 0,
+      lastFingerprint: null,
+      ...(t.input.decisionNeeded ? { input: { ...t.input, decisionNeeded: null } } : {}),
+    });
     this.store.addEvent({ projectId: t.projectId, taskId, type: "task.retry", message: `Manual retry of ${t.key}` });
     this.advance(t.projectId);
     return updated;
@@ -440,9 +506,17 @@ export class Orchestrator {
     return this.store.getWorker(workerId)!;
   }
 
-  heartbeat(hb: Heartbeat): { cancel: string[]; known: boolean } {
+  /** Asks one worker (or all) to re-detect tools and providers; delivered with its next heartbeat. */
+  requestRedetect(workerId?: string): string[] {
+    const ids = workerId ? [workerId] : this.store.listWorkers().filter((w) => w.status !== "offline").map((w) => w.id);
+    for (const id of ids) this.redetectRequests.add(id);
+    return ids;
+  }
+
+  heartbeat(hb: Heartbeat): { cancel: string[]; known: boolean; redetect: boolean } {
     const w = this.store.getWorker(hb.workerId);
-    if (!w) return { cancel: [], known: false };
+    if (!w) return { cancel: [], known: false, redetect: false };
+    const redetect = this.redetectRequests.delete(hb.workerId);
     const now = Date.now();
     this.store.updateWorker(hb.workerId, {
       resources: hb.resources,
@@ -465,7 +539,7 @@ export class Orchestrator {
       }
       this.store.db.prepare("UPDATE tasks SET lease_expires_at = ?, status = CASE WHEN status = 'QUEUED' THEN 'RUNNING' ELSE status END, updated_at = ? WHERE id = ?").run(now + this.leaseTtlMs, now, task.id);
     }
-    return { cancel, known: true };
+    return { cancel, known: true, redetect };
   }
 
   /** Leases up to `slots` tasks compatible with the worker. Atomic per task (CAS on status). */
@@ -493,6 +567,7 @@ export class Orchestrator {
     const activeByProject = new Map<string, number>();
     for (const t of this.store.listLeasedTasks()) activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
     const rctx = routingContext(this.store);
+    const globalProviders = this.providerSettings();
     /** projectId -> null (no planning live) or the ids still allowed to run (kept, merging work). */
     const holds = new Map<string, Set<string> | null>();
 
@@ -558,9 +633,10 @@ export class Orchestrator {
           role,
           mode,
           worker,
-          preferences: p.settings.providerPreferences,
-          disabled: p.settings.disabledProviders,
+          ...effectiveProviderPrefs(p.settings, globalProviders),
           modelOverrides: p.settings.modelOverrides,
+          defaultModels: globalProviders.models,
+          ollamaRoleModels: globalProviders.ollamaRoleModels,
           needsVision: task.type === "visual-review",
           needsMcp: mcpServers.length > 0,
           avoidProvider: avoid,
@@ -661,7 +737,13 @@ export class Orchestrator {
           attempt,
           branch: fresh.branch,
           baseBranch: fresh.baseBranch,
-          input: { ...fresh.input, worktreeKey: fresh.input.worktreeKey ?? fresh.key, cycle: fresh.cycle },
+          input: {
+            ...fresh.input,
+            worktreeKey: fresh.input.worktreeKey ?? fresh.key,
+            cycle: fresh.cycle,
+            // Read at lease time so a settings change before delivery still applies.
+            ...(fresh.type === "deliver" ? { holdMain: p.settings.deliveryRequiresApproval && !p.counters.deliveryApprovedAt } : {}),
+          },
         },
         project: {
           id: p.id,
@@ -861,13 +943,25 @@ export class Orchestrator {
     const project = this.store.getProject(projectId)!;
 
     if ((project.phase === "IMPLEMENTATION" || project.phase === "REPAIR") && live(WORK_TYPES).length === 0 && live(["planning"]).length === 0) {
+      // Questions only the user can answer: no replan, no further cycles.
+      const decisions = fresh.filter((t) => t.status === "BLOCKED" && typeof t.input.decisionNeeded === "string" && t.input.decisionNeeded);
+      if (decisions.length) {
+        this.blockProject(projectId, `Needs your decision: ${decisions.map((t) => `${t.key}: ${String(t.input.decisionNeeded)}`).join(" | ")}. Update the task or requirements, then Resume.`);
+        return;
+      }
       const blockedWork = fresh.filter((t) => ["implement", "repair", "docs", "conflict"].includes(t.type) && t.status === "BLOCKED" && !t.input.replanned);
       if (blockedWork.length && (project.counters.replans ?? 0) < 1) {
         for (const b of blockedWork) this.store.updateTask(b.id, { input: { ...b.input, replanned: true } });
         this.replanProject(projectId, `blocked tasks: ${blockedWork.map((b) => `${b.key} (${truncateMiddle(b.blockedReason ?? "", 300)})`).join("; ")}`);
         return;
       }
-      if (!fresh.some((t) => ["implement", "docs", "repair"].includes(t.type) && t.status === "COMPLETED")) {
+      // Only integrated work counts: implement/docs tasks, or repairs that are their own work target
+      // (quality/acceptance repairs). Review-repair helpers (input.targetTaskId) complete without
+      // integrating anything themselves.
+      const integrated = fresh.some(
+        (t) => t.status === "COMPLETED" && (t.type === "implement" || t.type === "docs" || (t.type === "repair" && !t.input.targetTaskId)),
+      );
+      if (!integrated) {
         this.blockProject(projectId, "No implementation task could be completed.");
         return;
       }
@@ -922,6 +1016,18 @@ export class Orchestrator {
         this.blockProject(projectId, `Delivery failed: ${deliver.blockedReason ?? "see task log"}`);
         return;
       }
+      if (deliver?.status === "COMPLETED" && deliver.result?.heldForApproval === true && !project.counters.deliveryApprovedAt) {
+        if (!project.counters.awaitingDeliveryApproval) {
+          this.store.updateProject(projectId, { counters: { ...project.counters, awaitingDeliveryApproval: Date.now() } });
+          this.store.addEvent({
+            projectId,
+            type: "delivery.awaiting_approval",
+            level: "decision",
+            message: "Delivery is ready and waits for your approval: the main branch is unchanged until you approve (the work is on studio/integration)",
+          });
+        }
+        return;
+      }
       // The retrospective is informational; delivery itself must have succeeded.
       if (deliver?.status === "COMPLETED" && d.every((t) => TERMINAL.includes(t.status))) this.completeProject(projectId);
     }
@@ -947,7 +1053,15 @@ export class Orchestrator {
         return;
       }
       case "analysis": {
-        const a = AnalysisOutput.parse(out);
+        // deliveryRequiresApproval defaults to false for providers/outputs that predate the field.
+        const a = AnalysisOutput.parse({ deliveryRequiresApproval: false, ...out });
+        if (a.deliveryRequiresApproval && !p.settings.deliveryRequiresApproval) {
+          // Only ever enables the safeguard; a user's explicit setting is never turned off here.
+          p.settings = { ...p.settings, deliveryRequiresApproval: true };
+          this.store.updateProject(p.id, { settings: p.settings });
+          a.assumptions.push("The assignment asks not to change the main branch until the user says so: delivery waits for the user's approval (studio commits on studio/* branches are internal and allowed).");
+          this.store.addEvent({ projectId: p.id, type: "decision.delivery", level: "decision", message: "Delivery will wait for your approval before the main branch is updated (requested in the assignment)" });
+        }
         this.memory.put(p.id, "requirements.md", renderRequirements(p, a));
         this.memory.put(p.id, "product-specification.md", a.productSpecificationMarkdown);
         const criteria = a.acceptanceCriteria.map((x) => ({ id: x.id, text: x.text, requirementIds: x.requirementIds, verification: x.verification, mandatory: x.mandatory }));
@@ -1014,8 +1128,20 @@ export class Orchestrator {
       case "docs":
       case "repair":
       case "conflict": {
-        // verificationPending defaults to [] for providers/outputs that predate the field.
-        const report = ImplementationReport.parse({ verificationPending: [], ...out });
+        // verificationPending / needsUserDecision default to [] for providers/outputs that predate them.
+        const report = ImplementationReport.parse({ verificationPending: [], needsUserDecision: [], ...out });
+        if (report.needsUserDecision.length) {
+          // Retrying cannot resolve a question only the user can answer: stop and ask instead of burning cycles.
+          const target = task.input.targetTaskId ? this.mustTask(String(task.input.targetTaskId)) : task;
+          const questions = report.needsUserDecision.join("; ");
+          this.store.updateTask(task.id, { result: { ...report, diffStat: c.diffStat } });
+          if (target.id !== task.id) this.completeTask(task, c, { ...report, stoppedFor: "user decision" });
+          this.store.addEvent({ projectId: p.id, taskId: target.id, type: "task.decision_needed", level: "decision", message: `${target.key} needs your decision: ${truncateMiddle(questions, 400)}` });
+          this.blockTask(this.mustTask(target.id), `Needs your decision: ${questions}`);
+          const blocked = this.mustTask(target.id);
+          this.store.updateTask(blocked.id, { input: { ...blocked.input, decisionNeeded: questions } });
+          return;
+        }
         if (!c.commit && task.type !== "conflict") {
           this.handleFailure(task, ex, { ...c, status: "failed", failureClass: "implementation_bug", error: `The agent produced no code changes. Report: ${report.summary}` });
           return;
@@ -1512,6 +1638,10 @@ export class Orchestrator {
       const round = task.cycle || 1;
       const dkey = round > 1 ? `deliver-${round}` : "deliver";
       this.addTask(p, { key: dkey, type: "deliver", title: "Final delivery: reports, artifacts, release preparation", priority: 90, cycle: round });
+      const fresh = this.mustProject(p.id);
+      // Every delivery round needs its own approval.
+      if (fresh.counters.awaitingDeliveryApproval || fresh.counters.deliveryApprovedAt)
+        this.store.updateProject(p.id, { counters: { ...fresh.counters, awaitingDeliveryApproval: 0, deliveryApprovedAt: 0 } });
       this.addTask(p, {
         key: round > 1 ? `retrospective-${round}` : "retrospective",
         cycle: round,
@@ -1565,6 +1695,18 @@ export class Orchestrator {
     const fp = ex.status === "failed" && ex.fingerprint ? ex.fingerprint : failureFingerprint(cls, error);
     this.store.updateExecution(ex.id, { status: "failed", failureClass: cls, error: truncateMiddle(error, 20_000), fingerprint: fp });
 
+    // A saved session the CLI cannot resume (e.g. after a restart) is neither the agent's fault nor a
+    // provider outage: forget the session and run again in a fresh one, without cooldown or attempt.
+    // Only the worker's explicit class; workers with older code report Claude's exact error as provider_failure.
+    const resumeLost = cls === "session_not_found" || (cls === "provider_failure" && error.startsWith(CLAUDE_RESUME_NOT_FOUND));
+    if (task.input.resume && resumeLost) {
+      const input: Record<string, unknown> = { ...task.input };
+      delete input.resume;
+      this.store.updateTask(task.id, { status: "READY", attempts: Math.max(0, task.attempts - 1), input, notBefore: Date.now() + 2000 });
+      this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.retry", level: "warn", message: `${task.key}: the saved ${ex.provider ?? "provider"} session could not be resumed; retrying in a fresh session` });
+      return;
+    }
+
     // Provider-level failures: route elsewhere / wait, without burning an attempt.
     if (PROVIDER_FAILURES.has(cls) || (cls === "missing_credentials" && ex.provider)) {
       const until = Date.now() + (cls === "rate_limited" ? (c.retryAfterMs ?? 30 * 60_000) : cls === "missing_credentials" ? 6 * 3_600_000 : 10 * 60_000);
@@ -1585,6 +1727,14 @@ export class Orchestrator {
       return;
     }
     if (cls === "environment_failure") {
+      // A transient environment problem (e.g. a compiler-server hiccup) is retried on the same worker a
+      // few times without charging an attempt, instead of blocking the task on a single-worker setup.
+      const transient = Number(task.input.transientEnvRetries ?? 0);
+      if (error.includes(TRANSIENT_ENVIRONMENT_FAILURE) && transient < 3) {
+        this.store.updateTask(task.id, { status: "RETRYING", attempts: Math.max(0, task.attempts - 1), notBefore: Date.now() + 60_000 * (transient + 1), input: { ...task.input, transientEnvRetries: transient + 1 } });
+        this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.retry", level: "warn", message: `${task.key}: ${TRANSIENT_ENVIRONMENT_FAILURE} on ${ex.workerId}; retrying (${transient + 1}/3) without charging an attempt` });
+        return;
+      }
       const excluded = [...new Set([...((task.input.excludeWorkers as string[]) ?? []), ex.workerId])];
       const others = this.store.listWorkers().filter((w) => !excluded.includes(w.id) && w.status === "online");
       if (others.length === 0 || excluded.length > 3) {

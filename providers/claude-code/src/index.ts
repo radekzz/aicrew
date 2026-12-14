@@ -3,6 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   classifyProviderError,
+  runWithFreshSessionFallback,
+  RESUME_FAILURE_MAX_MS,
   commandVersion,
   DEFAULT_ALLOWED_DOMAINS,
   JsonLineParser,
@@ -15,7 +17,7 @@ import {
   type ProviderUsage,
 } from "@aicrew/provider-sdk";
 import { agentEnv, denyReadPaths, mcpLaunch, sensitivePaths, workspaceKeepPaths } from "@aicrew/security";
-import { newToken, redact, safeJsonParse, studioHome, type McpServer } from "@aicrew/shared";
+import { CLAUDE_RESUME_NOT_FOUND, newToken, redact, safeJsonParse, studioHome, type McpServer } from "@aicrew/shared";
 import type { ChildProcess } from "node:child_process";
 
 /**
@@ -171,7 +173,12 @@ export class ClaudeCodeProvider implements AIProvider {
     return args;
   }
 
-  async execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+  /** Runs the request; a resume of a session the CLI cannot find is repeated once in a fresh session. */
+  execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+    return runWithFreshSessionFallback(req, (r) => this.executeOnce(r));
+  }
+
+  private async executeOnce(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
     const started = Date.now();
     this.stats.executions++;
     const dir = mkdtempSync(join(tmpdir(), "aicrew-claude-"));
@@ -180,6 +187,7 @@ export class ClaudeCodeProvider implements AIProvider {
     let final: Record<string, unknown> | null = null;
     let sessionId: string | null = null;
     let lastText = "";
+    let toolEvents = 0;
     const emit = req.onEvent ?? (() => {});
 
     const parser = new JsonLineParser(
@@ -195,6 +203,7 @@ export class ClaudeCodeProvider implements AIProvider {
               lastText = c.text;
               emit({ stream: "stdout", text: c.text });
             } else if (c.type === "tool_use") {
+              toolEvents++;
               const input = c.input as Record<string, unknown>;
               const brief = input?.command ?? input?.file_path ?? input?.pattern ?? input?.path ?? "";
               emit({ stream: "tool", text: `${String(c.name)} ${String(brief).slice(0, 300)}` });
@@ -274,7 +283,10 @@ export class ClaudeCodeProvider implements AIProvider {
     }
     if (!f || f.is_error || res.code !== 0) {
       const errText = redact([f?.result, f?.subtype, res.stderr.slice(-4000), res.code !== 0 ? `exit ${res.code}` : ""].filter(Boolean).join("\n"));
-      const cls = classifyProviderError(errText, res.code);
+      // The CLI's own error (not the agent's text): a non-success result subtype or stderr, before any tool use.
+      const cliError = `${f && f.subtype !== "success" ? String(f.result ?? "") : ""}\n${res.stderr.slice(-4000)}`;
+      const resumeNotFound = Boolean(req.resumeSessionId) && toolEvents === 0 && durationMs < RESUME_FAILURE_MAX_MS && cliError.includes(CLAUDE_RESUME_NOT_FOUND);
+      const cls = resumeNotFound ? { failureClass: "session_not_found" as const, retryAfterMs: null } : classifyProviderError(errText, res.code);
       this.stats.failed++;
       return { status: "failed", output: null, text: lastText, sessionId, failureClass: cls.failureClass, error: errText || "Claude Code failed without output", retryAfterMs: cls.retryAfterMs, usage, durationMs };
     }

@@ -62,6 +62,36 @@ describe.skipIf(!sb.available)(`OS sandbox (${sb.kind})`, () => {
     expect(r.output).toMatch(/not permitted|denied/i);
   });
 
+  it.skipIf(sb.kind !== "seatbelt")("keeps project commands away from the shared C# compiler server socket (no use, no takeover)", async () => {
+    // Roslyn's server socket is /tmp/<43-char base64url hash>; other sockets and plain /tmp files keep working.
+    const rnd = () => Array.from({ length: 34 }, () => "abcdefghijklmnopqrstuvwxyz"[Math.floor(Math.random() * 26)]).join("");
+    const shared = `/tmp/aicrewsec${rnd()}`; // 43 characters after /tmp/
+    const takeover = `/tmp/aicrewtko${rnd()}`;
+    const other = `/tmp/aicrew-ok-${process.pid}.sock`;
+    expect(shared.length - 5).toBe(43);
+    const servers = [shared, other].map((p) => {
+      rmSync(p, { force: true });
+      const s = createServer((c) => c.end("hi"));
+      s.listen(p);
+      return s;
+    });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      const script = `const n=require("net"),fs=require("fs");const t=p=>new Promise(r=>{const c=n.connect(p);c.on("data",()=>{r("ok");c.end()});c.on("error",e=>r(e.code))});(async()=>{const out={shared:await t(${JSON.stringify(shared)}),other:await t(${JSON.stringify(other)})};try{fs.unlinkSync(${JSON.stringify(shared)});out.unlink="ok"}catch(e){out.unlink=e.code}out.bind=await new Promise(r=>{const s=n.createServer();s.on("error",e=>r(e.code));s.listen(${JSON.stringify(takeover)},()=>{s.close();r("ok")})});try{fs.writeFileSync("/tmp/aicrew-plain-${process.pid}","x");fs.unlinkSync("/tmp/aicrew-plain-${process.pid}");out.plain="ok"}catch(e){out.plain=e.code}console.log("RESULT"+JSON.stringify(out))})()`;
+      writeFileSync(join(ws, "probe.cjs"), script);
+      for (const allowNetwork of [false, true]) {
+        const r = await runCommand({ command: `"${process.execPath}" probe.cjs`, cwd: ws, sandbox: { writablePaths: [ws], allowNetwork } });
+        expect(r.sandboxed).toBe(true);
+        const out = JSON.parse(r.output.split("RESULT")[1].trim());
+        expect(out, `allowNetwork=${allowNetwork}`).toEqual({ shared: "EPERM", other: "ok", unlink: "EPERM", bind: "EPERM", plain: "ok" });
+      }
+      expect(existsSync(shared)).toBe(true); // the shared socket was not replaced
+    } finally {
+      for (const s of servers) s.close();
+      for (const p of [shared, other, takeover]) rmSync(p, { force: true });
+    }
+  });
+
   it("blocks outbound network when the policy disallows it", async () => {
     const r = await runCommand({ command: "curl -sS -m 5 https://example.com -o /dev/null", cwd: ws, sandbox: policy(), timeoutMs: 20_000 });
     expect(r.exitCode).not.toBe(0);

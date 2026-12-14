@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from "react-router";
-import { Activity, Bot, Cpu, FolderKanban, LogOut, PlugZap, Plus, Search, Server, Sparkles, Wifi, WifiOff } from "lucide-react";
-import { useOverview } from "@/lib/queries";
+import { Activity, AlertTriangle, Bot, Cpu, FolderKanban, LogOut, PlugZap, Plus, Search, Server, Sparkles, Wifi, WifiOff } from "lucide-react";
+import { useOverview, useProviders } from "@/lib/queries";
 import { useLive } from "@/lib/live";
 import { setToken } from "@/lib/api";
 import { cn, formatAgo, useNow } from "@/lib/utils";
@@ -43,12 +43,38 @@ export function AppShell({ children }: { children: ReactNode }) {
       <Sidebar />
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar />
+        <NoProviderBanner />
         <main className="min-h-0 flex-1 overflow-y-auto">{children}</main>
       </div>
       {wizardOpen && (
         <Suspense fallback={null}>
           <NewProjectWizard open onOpenChange={(o) => !o && closeWizard()} />
         </Suspense>
+      )}
+    </div>
+  );
+}
+
+/** First-run hint: shown while no online worker reports an available AI provider. */
+function NoProviderBanner() {
+  const { data } = useProviders();
+  const location = useLocation();
+  if (!data) return null;
+  const online = data.workers.filter((w) => w.status !== "offline");
+  if (online.some((w) => w.providers.some((p) => p.available))) return null;
+  const onProviders = location.pathname.startsWith("/providers");
+  return (
+    <div role="status" className="flex items-center gap-2.5 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-[12.5px] text-amber-100">
+      <AlertTriangle className="size-4 shrink-0 text-amber-300" />
+      <span className="flex-1">
+        {online.length === 0
+          ? "No worker is connected yet. Start a worker (pnpm worker:start) on a machine with an AI coding CLI."
+          : "No AI provider is available on any worker. Install and sign in to Claude Code, Codex, OpenCode or Ollama on a worker machine; it is detected automatically."}
+      </span>
+      {!onProviders && (
+        <Link to="/providers" className="shrink-0 font-medium text-amber-200 underline underline-offset-2 hover:text-amber-100">
+          Connect your providers
+        </Link>
       )}
     </div>
   );

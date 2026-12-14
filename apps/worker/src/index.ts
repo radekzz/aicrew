@@ -5,7 +5,7 @@ import pino from "pino";
 import { createProviderRegistry } from "@aicrew/providers";
 import { createAdapterRegistry } from "@aicrew/adapters";
 import { executeTask } from "@aicrew/agent-runtime";
-import { loadMcpServers, redact, registerSecretValues, sleep, type ArtifactRef, type LeasedTask, type ProviderStatus, type StudioConfig } from "@aicrew/shared";
+import { loadConfig, loadMcpServers, redact, registerSecretValues, sleep, type ArtifactRef, type LeasedTask, type ProviderStatus, type StudioConfig } from "@aicrew/shared";
 import type { ProviderRegistry } from "@aicrew/provider-sdk";
 import type { AdapterRegistry } from "@aicrew/project-sdk";
 import { detectCapabilities, sampleResources } from "./detect.ts";
@@ -63,9 +63,37 @@ export class WorkerRuntime {
       const a: Awaited<ReturnType<typeof p.checkAvailability>> = await p.checkAvailability().catch((e: Error) => ({ installed: false, authenticated: "unknown" as const, available: false, reason: e.message }));
       const caps = await p.getCapabilities().catch(() => null);
       const traits = caps ? { codeEditing: caps.codeEditing, structured: caps.structuredOutput || true, maxComplexity: { light: 1, standard: 2, complex: 3 }[caps.maxComplexity], vision: caps.vision } : undefined;
-      out.push({ id: p.id, installed: a.installed, authenticated: a.authenticated, available: a.available, version: a.version, reason: a.reason, models: a.models, traits });
+      out.push({ id: p.id, installed: a.installed, authenticated: a.authenticated, available: a.available, version: a.version, reason: a.reason, models: a.models, traits, checkedAt: Date.now() });
     }
     this.providerStatus = out;
+  }
+
+  private redetecting: Promise<void> | null = null;
+
+  /**
+   * Re-detects tools and providers (on request from the dashboard, via the heartbeat response) and
+   * re-registers, so a newly installed or newly signed-in CLI is used without a restart. Picks up a
+   * changed Ollama host from this installation's config.json (OLLAMA_HOST still wins).
+   */
+  redetect(): Promise<void> {
+    this.redetecting ??= (async () => {
+      try {
+        const fresh = loadConfig({ home: this.cfg.home, repoRoot: this.cfg.repoRoot });
+        if (fresh.ollama.host !== this.cfg.ollama.host) {
+          this.cfg = { ...this.cfg, ollama: fresh.ollama };
+          // Running tasks keep the registry they started with.
+          this.providers = await createProviderRegistry({ ollamaHost: this.cfg.ollama.host, ollamaRoleModels: this.cfg.ollama.roleModels, plugins: this.cfg.plugins });
+        }
+      } catch (e) {
+        this.log.warn({ err: (e as Error).message }, "could not re-read config.json; keeping the current provider settings");
+      }
+      this.capabilities = await detectCapabilities();
+      await this.refreshProviders();
+      await this.register();
+    })()
+      .catch((e) => this.log.warn({ err: (e as Error).message }, "re-detection failed"))
+      .finally(() => (this.redetecting = null));
+    return this.redetecting;
   }
 
   private caps(): string[] {
@@ -116,7 +144,8 @@ export class WorkerRuntime {
     await this.connect();
     this.timers.push(setInterval(() => void this.heartbeat(), 10_000));
     this.timers.push(setInterval(() => void this.flushLogs(), 1_000));
-    this.timers.push(setInterval(() => void this.refreshProviders().then(() => this.heartbeat(true)), 10 * 60_000));
+    // Automatic detection: newly installed / signed-in providers appear within a few minutes.
+    this.timers.push(setInterval(() => void this.refreshProviders().then(() => this.heartbeat(true)), 3 * 60_000));
     this.timers.push(setInterval(() => void this.flushPending(), 15_000));
     void this.leaseLoop();
   }
@@ -140,7 +169,7 @@ export class WorkerRuntime {
   private async heartbeat(withProviders = false): Promise<void> {
     if (!this.registered) return;
     try {
-      const res = await this.api<{ cancel: string[]; known: boolean }>("/api/worker/heartbeat", {
+      const res = await this.api<{ cancel: string[]; known: boolean; redetect?: boolean }>("/api/worker/heartbeat", {
         workerId: this.cfg.workerId,
         resources: sampleResources(this.cfg.workspacesDir),
         providers: withProviders ? this.providerStatus : undefined,
@@ -152,6 +181,7 @@ export class WorkerRuntime {
         await this.connect();
         return;
       }
+      if (res.redetect) void this.redetect();
       for (const id of res.cancel) {
         const r = this.running.get(id);
         if (r && !r.abort.signal.aborted) {

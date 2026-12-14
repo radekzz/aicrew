@@ -33,15 +33,21 @@ pnpm studio:start
 
 `pnpm studio:start` starts the control plane and a supervised local worker and prints the dashboard URL including the admin token in the URL fragment (`http://127.0.0.1:4317/#token=…`). Open it once; the dashboard stores the token in the browser.
 
-### Log in to the AI CLIs (once)
+### Connect your providers (once per machine)
+
+Install and sign in to whichever AI coding CLIs you use, on every machine that runs a worker. Nothing else is needed: workers detect installed and signed-in providers automatically and use them.
 
 ```bash
-claude            # then /login with your Claude subscription
-codex login       # "Sign in with ChatGPT"
-pnpm doctor       # should show claude-code: ok, codex: ok
+npm install -g @anthropic-ai/claude-code && claude    # then /login with your Claude subscription
+npm install -g @openai/codex && codex login           # "Sign in with ChatGPT"
+npm install -g opencode-ai && opencode auth login     # optional; subscription logins only, see below
+ollama pull qwen2.5-coder:7b                          # optional local models (https://ollama.com/download)
+pnpm doctor                                           # shows each provider and its login state
 ```
 
-The studio never asks for or stores API keys.
+Detection runs when a worker starts, every 3 minutes, and on demand (dashboard → Providers → **Re-detect**), so a provider you sign in to later is picked up without restarting. OpenCode stays disabled until you set `STUDIO_OPENCODE_SUBSCRIPTION_CONFIRMED=1` for the worker, because its stored credentials may be pay-per-use API keys. The studio never runs a login, never asks for or stores API keys, and never reads CLI credentials.
+
+Optional per-installation overrides (disabled providers, default order, default model per provider, Ollama host and per-role Ollama models) are edited on the Providers page and stored in `config.json` under `providers` and `ollama`.
 
 ## Distributed mode (several machines)
 
@@ -83,7 +89,11 @@ A project's workspace lives on one worker (its *home worker*). To let several ma
 | `STUDIO_WORKSPACES_DIR` / `workspacesDir` | `$STUDIO_HOME/workspaces` | studio worktrees (integration, tasks) on this worker |
 | `STUDIO_NO_OPEN` | - | `1` = `studio:start` does not open the browser |
 | `STUDIO_TLS_CERT`, `STUDIO_TLS_KEY` / `tls` | - | HTTPS for the control plane |
-| `OLLAMA_HOST` / `ollama.host` | `http://127.0.0.1:11434` | Ollama endpoint |
+| `OLLAMA_HOST` / `ollama.host` | `http://127.0.0.1:11434` | Ollama endpoint (per worker; the environment variable wins) |
+| `ollama.roleModels` | `{}` | Ollama model per role id, e.g. `{"documentation-engineer":"qwen2.5-coder:7b"}` |
+| `providers.disabled` | `[]` | providers never used on this installation (projects cannot re-enable them) |
+| `providers.order` | `[]` (= `claude-code, codex, opencode, ollama`) | default provider order for projects that kept the default preference |
+| `providers.models` | `{}` | default model per provider, e.g. `{"codex":"gpt-5-codex"}`; empty = the CLI's own default |
 | `plugins` | `[]` | extra provider/adapter modules |
 | `LOG_LEVEL` | `info` | pino log level; `LOG_REQUESTS=1` logs every HTTP request |
 

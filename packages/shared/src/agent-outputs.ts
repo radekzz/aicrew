@@ -41,6 +41,11 @@ export const AnalysisOutput = z.strictObject({
   openQuestions: z.array(z.strictObject({ question: Str, blocking: z.boolean(), assumedAnswer: Str })),
   risks: StrList,
   productSpecificationMarkdown: Str,
+  /**
+   * True when the assignment asks not to commit / push / change the main branch until the user
+   * says so. The studio then waits for the user's approval before delivery touches main.
+   */
+  deliveryRequiresApproval: z.boolean(),
 });
 export type AnalysisOutput = z.infer<typeof AnalysisOutput>;
 
@@ -113,6 +118,8 @@ export const ImplementationReport = z.strictObject({
   notes: Str,
   /** Checks the agent could not run itself (e.g. engine tooling outside its sandbox); the studio runs them. */
   verificationPending: StrList,
+  /** Findings or requirements the agent cannot resolve without a decision by the user (one question each). */
+  needsUserDecision: StrList,
 });
 export type ImplementationReport = z.infer<typeof ImplementationReport>;
 

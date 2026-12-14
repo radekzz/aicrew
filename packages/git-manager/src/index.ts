@@ -365,6 +365,97 @@ export async function mergeIntegrationIntoTask(taskWorktree: string, repoForLock
   });
 }
 
+async function mergeInProgress(worktree: string): Promise<boolean> {
+  return (await git(worktree, ["rev-parse", "-q", "--verify", "MERGE_HEAD"])).code === 0;
+}
+
+async function unmergedFiles(worktree: string): Promise<string[]> {
+  return (await git(worktree, ["diff", "--name-only", "--diff-filter=U"])).out.split("\n").filter(Boolean);
+}
+
+/** Files changed by the task: committed since the merge-base with `base`, uncommitted, and new untracked files. */
+export async function changedSinceBase(worktree: string, base = INTEGRATION_BRANCH): Promise<string[]> {
+  const mb = (await git(worktree, ["merge-base", base, "HEAD"])).out || base;
+  const tracked = (await git(worktree, ["diff", "--name-only", mb])).out.split("\n");
+  const untracked = (await git(worktree, ["ls-files", "--others", "--exclude-standard"])).out.split("\n");
+  return [...new Set([...tracked, ...untracked].filter(Boolean))];
+}
+
+/**
+ * Files changed by the task that still contain a real conflict block: a line starting with
+ * "<<<<<<< ", a line that is exactly "=======" and a line starting with ">>>>>>> ", all three.
+ */
+export async function conflictMarkerFiles(worktree: string, base = INTEGRATION_BRANCH): Promise<string[]> {
+  const out: string[] = [];
+  for (const f of await changedSinceBase(worktree, base)) {
+    try {
+      const p = join(worktree, f);
+      const st = lstatSync(p);
+      if (!st.isFile() || st.size > 5 * 1024 * 1024) continue;
+      const text = readFileSync(p, "utf8");
+      if (text.includes("\0")) continue;
+      if (/^<<<<<<< /m.test(text) && /^=======\r?$/m.test(text) && /^>>>>>>> /m.test(text)) out.push(f);
+    } catch {
+      /* deleted or unreadable: no markers */
+    }
+  }
+  return out;
+}
+
+export interface BaseSync {
+  action: "up-to-date" | "fast-forwarded" | "merged" | "conflict";
+  conflicts: string[];
+  ownCommits: number;
+  /** Uncommitted leftovers of an earlier attempt, saved before the branch was reset to the base. */
+  abandonedRef?: string;
+}
+
+/**
+ * Brings a reused task branch up to date with its base (normally the integration branch) before an
+ * agent works on it, so a branch created before earlier work was integrated (e.g. the scaffold) does
+ * not run against a stale tree.
+ * - A merge still in progress (e.g. an interrupted attempt) is kept: its conflicts are reported again
+ *   and unmerged state is never committed automatically.
+ * - A branch without commits of its own is reset to the base; uncommitted leftovers are first saved
+ *   to refs/studio/abandoned/<key>-<time>.
+ * - A branch with its own commits keeps them (leftovers committed) and gets the base merged in;
+ *   conflicts are left for the agent to resolve.
+ */
+export async function syncTaskBranchWithBase(taskWorktree: string, repoForLock: string, base = INTEGRATION_BRANCH): Promise<BaseSync> {
+  return withRepoLock(repoForLock, async () => {
+    const countOwn = async () => Number((await git(taskWorktree, ["rev-list", "--count", `${base}..HEAD`])).out || "0");
+    if (await mergeInProgress(taskWorktree)) {
+      // Files that still contain conflict blocks (unmerged index entries resolved in the tree count as resolved).
+      const conflicts = await conflictMarkerFiles(taskWorktree, base);
+      if (conflicts.length) return { action: "conflict", conflicts, ownCommits: await countOwn() };
+      // Resolved but never committed (interrupted after the resolution): finish the merge.
+      await commitAll(taskWorktree, "chore: merge the base branch");
+    }
+    if (await isAncestor(taskWorktree, base, "HEAD")) return { action: "up-to-date", conflicts: [], ownCommits: 0 };
+    const ownCommits = await countOwn();
+    if (ownCommits === 0) {
+      let abandonedRef: string | undefined;
+      if (await isDirty(taskWorktree)) {
+        await gitOk(taskWorktree, ["add", "-A"]);
+        const tree = await gitOk(taskWorktree, ["write-tree"]);
+        const sha = await gitOk(taskWorktree, ["commit-tree", tree, "-p", "HEAD", "-m", "studio: uncommitted leftovers of an interrupted attempt"]);
+        const branch = (await git(taskWorktree, ["rev-parse", "--abbrev-ref", "HEAD"])).out;
+        const key = branch.replace(/^studio\/task\//, "").replace(/[^A-Za-z0-9._-]/g, "-") || "task";
+        abandonedRef = `refs/studio/abandoned/${key}-${Date.now()}`;
+        await gitOk(taskWorktree, ["update-ref", abandonedRef, sha]);
+      }
+      await gitOk(taskWorktree, ["reset", "-q", "--hard", base]);
+      // Without -x: ignored build caches (e.g. Unity Library/, node_modules) stay.
+      if (abandonedRef) await gitOk(taskWorktree, ["clean", "-q", "-fd"]);
+      return { action: "fast-forwarded", conflicts: [], ownCommits, abandonedRef };
+    }
+    if (await isDirty(taskWorktree)) await commitAll(taskWorktree, "chore: save work before updating from the base branch");
+    const r = await git(taskWorktree, ["merge", "--no-ff", "--no-edit", base]);
+    if (r.code === 0) return { action: "merged", conflicts: [], ownCommits };
+    return { action: "conflict", conflicts: await unmergedFiles(taskWorktree), ownCommits };
+  });
+}
+
 export async function hasConflictMarkers(worktree: string): Promise<string[]> {
   const r = await git(worktree, ["grep", "-l", "-E", "^(<<<<<<<|>>>>>>>) "]);
   return r.code === 0 ? r.out.split("\n").filter(Boolean) : [];

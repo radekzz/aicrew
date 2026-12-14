@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createAdapterRegistry } from "@aicrew/adapters";
+import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure } from "@aicrew/adapters";
 import { parseTestCounts, type AdapterContext, type AdapterRegistry, type ProjectAdapter } from "@aicrew/project-sdk";
 
 const roots: string[] = [];
@@ -298,5 +298,24 @@ describe("parseTestCounts", () => {
   it("parses Unity NUnit XML", () => {
     const xml = '<?xml version="1.0"?>\n<test-run id="2" testcasecount="3" result="Failed(Child)" total="3" passed="2" failed="1" inconclusive="0" skipped="0" asserts="0" engine-version="3.5.0.0">';
     expect(parseTestCounts(xml)).toEqual({ total: 3, passed: 2, failed: 1, skipped: 0 });
+  });
+});
+
+describe("Unity compiler-server failures", () => {
+  it("only CS2011 on Bee response files is an environment failure, never a code error", () => {
+    const cs2011 =
+      "error CS2011: Chyba při otevírání souboru odpovědí /Users/x/.aicrew/workspaces/p/task-core/Library/Bee/artifacts/1900b0aP.dag/Game.Core.rsp\nerror CS1562: Outputs without source must have the /out option specified";
+    expect(isSharedCompilerServerFailure(cs2011)).toBe(true);
+    expect(isSharedCompilerServerFailure("error CS2011: Error opening response file C:\\p\\Library\\Bee\\artifacts\\x.dag\\A.rsp2")).toBe(true);
+    expect(isSharedCompilerServerFailure("Assets/Scripts/Player.cs(12,5): error CS0103: The name 'foo' does not exist")).toBe(false);
+    expect(isSharedCompilerServerFailure("error CS2011: Error opening response file /p/custom/build.rsp")).toBe(false);
+
+    const failed = { status: "failed" as const, summary: "build failed", outcome: { command: "bash Tools/ci/build.sh", cwd: "/p", exitCode: 1, durationMs: 1, output: cs2011, timedOut: false, sandboxed: true } };
+    const r = classifyUnityEnvironment(failed, "build");
+    expect(r.status).toBe("blocked");
+    expect(r.summary).toContain("transient environment failure");
+    const codeError = { ...failed, outcome: { ...failed.outcome, output: "Assets/A.cs(1,1): error CS1002: ; expected" } };
+    expect(classifyUnityEnvironment(codeError, "build").status).toBe("failed");
+    expect(classifyUnityEnvironment({ ...failed, status: "passed" as const }, "build").status).toBe("passed");
   });
 });

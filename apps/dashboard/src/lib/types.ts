@@ -69,6 +69,8 @@ export interface ProjectSettings {
   modelOverrides: Record<string, string>;
   /** MCP servers for this project: omitted = every connected server. */
   mcpServers?: string[];
+  /** Delivery leaves main unchanged until the user approves it. */
+  deliveryRequiresApproval?: boolean;
 }
 
 export interface Project {
@@ -87,7 +89,7 @@ export interface Project {
   homeWorkerId: string | null;
   adapter: string | null;
   commands: Record<string, string | null>;
-  counters: { qualityCycles?: number; acceptanceCycles?: number; replans?: number; fingerprints?: Record<string, number> };
+  counters: { qualityCycles?: number; acceptanceCycles?: number; replans?: number; fingerprints?: Record<string, number>; awaitingDeliveryApproval?: number; deliveryApprovedAt?: number };
   blocker: string | null;
   createdAt: number;
   updatedAt: number;
@@ -182,6 +184,8 @@ export interface ProviderStatus {
   reason?: string;
   models?: string[];
   cooldownUntil?: number;
+  /** When the worker last checked this provider. */
+  checkedAt?: number;
 }
 
 export interface WorkerResources {
@@ -351,6 +355,25 @@ export interface AgentDefinition {
   resourceLimits: { timeoutMinutes?: number; memoryMB?: number };
   retryPolicy: { maxAttempts: number; backoffSeconds: number; backoffMultiplier: number };
   version: string;
+  /** builtin (repository), custom (user catalog) or overridden (user catalog replaces a built-in). */
+  source?: CatalogSource;
+}
+
+export type CatalogSource = "builtin" | "custom" | "overridden";
+
+export interface CatalogMeta {
+  capabilities: string[];
+  providers: string[];
+  adapters: string[];
+  categories: string[];
+}
+
+export interface ProviderSettings {
+  disabled: string[];
+  order: string[];
+  models: Record<string, string>;
+  ollama: { host: string; roleModels: Record<string, string> };
+  ollamaHostFromEnv?: boolean;
 }
 
 export interface Skill {
@@ -361,9 +384,9 @@ export interface Skill {
   adapters: string[];
   roles: string[];
   body: string;
-  path: string;
   hash: string;
   files: string[];
+  source?: CatalogSource;
 }
 
 export interface Lesson {

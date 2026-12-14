@@ -23,6 +23,14 @@ export const StudioConfigFile = z.object({
   ollama: z
     .object({ host: z.string().default("http://127.0.0.1:11434"), roleModels: z.record(z.string(), z.string()).default({}) })
     .default({ host: "http://127.0.0.1:11434", roleModels: {} }),
+  /** Optional provider overrides for this installation (all empty = detected providers, their own default models). */
+  providers: z
+    .object({
+      disabled: z.array(z.string()).default([]),
+      order: z.array(z.string()).default([]),
+      models: z.record(z.string(), z.string()).default({}),
+    })
+    .default({ disabled: [], order: [], models: {} }),
 });
 export type StudioConfigFile = z.infer<typeof StudioConfigFile>;
 
@@ -77,7 +85,10 @@ export const DEFAULT_PROJECTS_DIR = "~/aicrew-projects";
 export function updateConfigFile(patch: Partial<StudioConfigFile>, home = studioHome()): StudioConfigFile {
   const path = configPath(home);
   const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
-  const merged = { ...raw, ...patch };
+  // One level deep, so unknown nested keys (e.g. inside `ollama` or `providers`) are kept.
+  const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const merged: Record<string, unknown> = { ...raw };
+  for (const [k, v] of Object.entries(patch)) merged[k] = isObj(v) && isObj(raw[k]) ? { ...raw[k], ...v } : v;
   const parsed = StudioConfigFile.parse(merged); // validates; the raw merge is what gets written
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(merged, null, 2), { mode: 0o600 });

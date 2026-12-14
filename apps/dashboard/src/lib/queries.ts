@@ -5,6 +5,8 @@ import { errorMessage } from "./utils";
 import type {
   AgentDefinition,
   AuditEntry,
+  CatalogMeta,
+  ProviderSettings,
   Lesson,
   LogEntry,
   Metrics,
@@ -60,6 +62,8 @@ export const useWorkers = () => useQuery({ queryKey: ["workers"], queryFn: () =>
 export const useProviders = () => useQuery({ queryKey: ["providers"], queryFn: () => api.get<ProvidersInfo>("/api/providers") });
 export const useAgents = () => useQuery({ queryKey: ["agents"], queryFn: () => api.get<AgentDefinition[]>("/api/agents"), staleTime: 60_000 });
 export const useSkills = () => useQuery({ queryKey: ["skills"], queryFn: () => api.get<Skill[]>("/api/skills"), staleTime: 60_000 });
+export const useCatalogMeta = () => useQuery({ queryKey: ["catalog-meta"], queryFn: () => api.get<CatalogMeta>("/api/catalog/meta"), staleTime: Infinity });
+export const useProviderSettings = () => useQuery({ queryKey: ["provider-settings"], queryFn: () => api.get<ProviderSettings>("/api/provider-settings") });
 export const useLessons = () => useQuery({ queryKey: ["lessons"], queryFn: () => api.get<Lesson[]>("/api/lessons") });
 export const useMetrics = () => useQuery({ queryKey: ["metrics"], queryFn: () => api.get<Metrics>("/api/metrics") });
 export const useSystem = () =>

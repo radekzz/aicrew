@@ -775,3 +775,239 @@ describe("resume, dependency guard and failure observability", () => {
     expect(store.getTaskByKey(p.id, "other")!.status).toBe("REVIEW_REQUIRED");
   });
 });
+
+describe("user decisions, studio git mechanics and delivery approval", () => {
+  const report = { summary: "done", filesChanged: ["a.js"], testsAdded: [], incomplete: [], rootCause: null, notes: "", verificationPending: [] };
+  function implementing(settings: Record<string, unknown> = {}) {
+    orch.registerWorker(worker("w", ["git", "nodejs"]));
+    const p = newProject(settings);
+    for (const t of store.listTasks(p.id)) store.updateTask(t.id, { status: "COMPLETED" });
+    store.updateProject(p.id, { phase: "IMPLEMENTATION", homeWorkerId: "w", adapter: "nodejs" });
+    return store.getProject(p.id)!;
+  }
+
+  it("does not start a quality cycle when only review-repair helpers completed", () => {
+    const p = implementing();
+    const scaffold = orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold" });
+    store.updateTask(scaffold.id, { status: "BLOCKED", blockedReason: "review still blocking", input: { ...scaffold.input, replanned: true } });
+    for (const k of ["scaffold-fix1", "scaffold-fix2"]) {
+      const fix = orch.addTask(p, { key: k, type: "repair", title: k, input: { targetTaskId: scaffold.id } });
+      store.updateTask(fix.id, { status: "COMPLETED" });
+    }
+    orch.advance(p.id);
+    const after = store.getProject(p.id)!;
+    expect(after.status).toBe("blocked");
+    expect(after.blocker).toBe("No implementation task could be completed.");
+    expect(store.listTasks(p.id).some((t) => t.type === "quality")).toBe(false);
+  });
+
+  it("a repair that needs the user's decision blocks its target at once instead of burning cycles", () => {
+    const p = implementing();
+    const scaffold = orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold" });
+    store.updateTask(scaffold.id, { status: "REVIEW_REQUIRED" });
+    orch.addTask(p, { key: "scaffold-fix1", type: "repair", title: "fix", status: "READY", input: { targetTaskId: scaffold.id, findings: [] } });
+    const [l] = orch.lease("w", 1);
+    expect(l.task.key).toBe("scaffold-fix1");
+    expect(l.agent!.prompt).toContain("needsUserDecision");
+    expect(l.agent!.prompt).toContain("studio/* branches are infrastructure");
+    orch.complete(l.executionId, { ...completion(l.leaseToken, { ...report, needsUserDecision: ["May the scaffold commit be kept although the assignment says not to commit?"] }), commit: null });
+
+    const t = store.getTaskByKey(p.id, "scaffold")!;
+    expect(t.status).toBe("BLOCKED");
+    expect(t.blockedReason).toMatch(/^Needs your decision: May the scaffold commit/);
+    expect(store.getTaskByKey(p.id, "scaffold-fix1")!.status).toBe("COMPLETED");
+    expect(store.listEvents(p.id).find((e) => e.type === "task.decision_needed")!.level).toBe("decision");
+    expect(store.listTasks(p.id).filter((x) => x.type === "repair")).toHaveLength(1); // no further repair cycle
+
+    orch.advance(p.id);
+    const blocked = store.getProject(p.id)!;
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.blocker).toMatch(/^Needs your decision: scaffold: May the scaffold commit/);
+    expect(blocked.counters.replans ?? 0).toBe(0); // no automatic replan for a question only the user can answer
+
+    orch.resumeProject(p.id);
+    const resumed = store.getTaskByKey(p.id, "scaffold")!;
+    expect(resumed.status).toBe("READY");
+    expect(resumed.input.decisionNeeded).toBeNull();
+  });
+
+  it("delivery waits for approval before main changes and completes after approve-delivery", () => {
+    const p = implementing({ deliveryRequiresApproval: true });
+    store.updateProject(p.id, { phase: "DELIVERY" });
+    orch.addTask(store.getProject(p.id)!, { key: "deliver", type: "deliver", title: "Deliver", status: "READY" });
+    expect(() => orch.approveDelivery(p.id)).toThrow(/not waiting/);
+
+    const [l] = orch.lease("w", 1);
+    expect(l.task.input.holdMain).toBe(true);
+    orch.complete(l.executionId, completion(l.leaseToken, { fastForwarded: false, heldForApproval: true, head: "abc" }));
+    let now = store.getProject(p.id)!;
+    expect(now.status).toBe("running");
+    expect(now.phase).toBe("DELIVERY");
+    expect(now.counters.awaitingDeliveryApproval).toBeGreaterThan(0);
+    expect(store.listEvents(p.id).filter((e) => e.type === "delivery.awaiting_approval")).toHaveLength(1);
+    orch.advance(p.id); // stays waiting, no duplicate event
+    expect(store.listEvents(p.id).filter((e) => e.type === "delivery.awaiting_approval")).toHaveLength(1);
+
+    orch.approveDelivery(p.id);
+    expect(() => orch.approveDelivery(p.id)).toThrow(/not waiting/);
+    const [l2] = orch.lease("w", 1);
+    expect(l2.task.key).toBe("deliver-approved");
+    expect(l2.task.input.holdMain).toBe(false);
+    orch.complete(l2.executionId, completion(l2.leaseToken, { fastForwarded: true, heldForApproval: false, head: "abc" }));
+    now = store.getProject(p.id)!;
+    expect(now.status).toBe("completed");
+  });
+
+  it("each delivery round needs its own approval (resume clears an earlier approval)", () => {
+    const p = implementing({ deliveryRequiresApproval: true });
+    const core = orch.addTask(p, { key: "core", type: "implement", title: "Core" });
+    store.updateTask(core.id, { status: "COMPLETED" }); // integrated work exists
+    store.updateProject(p.id, { phase: "DELIVERY" });
+    orch.addTask(store.getProject(p.id)!, { key: "deliver", type: "deliver", title: "Deliver", status: "READY" });
+    const [l] = orch.lease("w", 1);
+    orch.complete(l.executionId, completion(l.leaseToken, { fastForwarded: false, heldForApproval: true }));
+    orch.approveDelivery(p.id);
+    const [l2] = orch.lease("w", 1);
+    expect(l2.task.key).toBe("deliver-approved");
+    orch.complete(l2.executionId, { ...completion(l2.leaseToken, {}), status: "failed", failureClass: "environment_failure", error: "main is dirty" });
+    expect(store.getProject(p.id)!.status).toBe("blocked");
+    orch.resumeProject(p.id);
+    expect(store.getProject(p.id)!.status).toBe("running");
+    expect(store.getProject(p.id)!.counters.deliveryApprovedAt).toBe(0);
+    // The repaired project reaches a new delivery round: main is held again.
+    store.updateProject(p.id, { phase: "DELIVERY" });
+    orch.addTask(store.getProject(p.id)!, { key: "deliver-2", type: "deliver", title: "Deliver", status: "READY" });
+    const [l3] = orch.lease("w", 1);
+    expect(l3.task.key).toBe("deliver-2");
+    expect(l3.task.input.holdMain).toBe(true);
+  });
+
+  it("a manual retry clears a pending user decision", () => {
+    const p = implementing();
+    const t = orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold" });
+    store.updateTask(t.id, { status: "BLOCKED", blockedReason: "Needs your decision: x", input: { ...t.input, decisionNeeded: "x" } });
+    orch.retryTask(t.id);
+    expect(store.getTask(t.id)!.input.decisionNeeded).toBeNull();
+    expect(store.getTask(t.id)!.status).not.toBe("BLOCKED");
+  });
+
+  it("a saved session that cannot be resumed is forgotten: no cooldown, no attempt, fresh session next", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold", status: "READY", input: { resume: { provider: "fake", sessionId: "3f605e7a" } } });
+    const [l] = orch.lease("w", 1);
+    expect(l.agent!.resumeSessionId).toBe("3f605e7a");
+    orch.complete(l.executionId, {
+      ...completion(l.leaseToken, {}),
+      status: "failed",
+      failureClass: "provider_failure", // what a worker with older code reports
+      error: "No conversation found with session ID: 3f605e7a\nerror_during_execution\nexit 1",
+      commit: null,
+    });
+    const t = store.getTaskByKey(p.id, "scaffold")!;
+    expect(t.status).toBe("READY");
+    expect(t.input.resume).toBeUndefined();
+    expect(t.attempts).toBe(0);
+    expect(store.providerCooldowns().filter((c) => c.cooldownUntil > Date.now())).toHaveLength(0);
+    expect(store.listEvents(p.id).some((e) => e.type === "provider.fallback")).toBe(false);
+    store.updateTask(t.id, { notBefore: 0 });
+    const [l2] = orch.lease("w", 1);
+    expect(l2.agent!.resumeSessionId).toBeNull();
+  });
+
+  it("only the explicit class forgets a session: app texts like 'Session not found' are normal failures", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "auth", type: "implement", title: "Auth", status: "READY", input: { resume: { provider: "fake", sessionId: "s1" } } });
+    const [l] = orch.lease("w", 1);
+    orch.complete(l.executionId, {
+      ...completion(l.leaseToken, {}),
+      status: "failed",
+      failureClass: "implementation_bug",
+      error: "Studio validation failed: GET /api/me → 404 Session not found; no session cookie found",
+      commit: null,
+    });
+    const t = store.getTaskByKey(p.id, "auth")!;
+    expect(t.status).toBe("RETRYING");
+    expect(t.attempts).toBe(1); // counted
+    expect(store.listEvents(p.id).some((e) => e.message.includes("could not be resumed"))).toBe(false);
+
+    // The explicit worker class works without the old Claude wording.
+    orch.addTask(p, { key: "ui", type: "implement", title: "UI", status: "READY", input: { resume: { provider: "fake", sessionId: "s2" } } });
+    const [l2] = orch.lease("w", 2).filter((x) => x.task.key === "ui");
+    orch.complete(l2.executionId, { ...completion(l2.leaseToken, {}), status: "failed", failureClass: "session_not_found", error: "resume failed", commit: null });
+    const u = store.getTaskByKey(p.id, "ui")!;
+    expect(u.status).toBe("READY");
+    expect(u.input.resume).toBeUndefined();
+    expect(u.attempts).toBe(0);
+  });
+
+  it("a transient environment failure is retried on the same worker without charging an attempt (at most 3 times)", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "missions", type: "implement", title: "Missions", status: "READY" });
+    const err = "studio validation failed: build blocked\n### build: build: transient environment failure: the C# compiler server could not open Unity's response files";
+    for (let i = 1; i <= 4; i++) {
+      const t0 = store.getTaskByKey(p.id, "missions")!;
+      store.updateTask(t0.id, { status: "READY", notBefore: 0 });
+      const [l] = orch.lease("w", 1);
+      orch.complete(l.executionId, { ...completion(l.leaseToken, {}), status: "failed", failureClass: "environment_failure", error: err });
+      const t = store.getTaskByKey(p.id, "missions")!;
+      if (i <= 3) {
+        expect(t.status).toBe("RETRYING");
+        expect(t.attempts).toBe(0);
+        expect(t.input.transientEnvRetries).toBe(i);
+        expect(t.input.excludeWorkers).toBeUndefined();
+      } else {
+        expect(t.status).toBe("BLOCKED"); // only worker, budget spent: the normal environment handling
+      }
+    }
+  });
+
+  it("without the setting delivery does not hold main", () => {
+    const p = implementing();
+    store.updateProject(p.id, { phase: "DELIVERY" });
+    orch.addTask(store.getProject(p.id)!, { key: "deliver", type: "deliver", title: "Deliver", status: "READY" });
+    const [l] = orch.lease("w", 1);
+    expect(l.task.input.holdMain).toBe(false);
+  });
+
+  it("analysis maps 'do not commit until I say' to deliveryRequiresApproval (enable only)", () => {
+    orch.registerWorker(worker("w", ["git", "nodejs"]));
+    const p = newProject();
+    const [b] = orch.lease("w", 1);
+    orch.complete(b.executionId, completion(b.leaseToken, { repoPath: "/repo", adapter: "nodejs" }));
+    const [a] = orch.lease("w", 1);
+    expect(a.task.type).toBe("analysis");
+    expect(a.agent!.prompt).toContain("deliveryRequiresApproval");
+    expect(a.agent!.prompt).toContain("Never write acceptance criteria about studio branch history");
+    orch.complete(
+      a.executionId,
+      completion(a.leaseToken, {
+        productSummary: "x",
+        projectType: "library",
+        targetPlatforms: [],
+        requirements: [{ id: "R1", text: "r", priority: "must" }],
+        acceptanceCriteria: [{ id: "AC1", text: "a", requirementIds: ["R1"], verification: "unit-test", mandatory: true }],
+        assumptions: [],
+        openQuestions: [],
+        risks: [],
+        productSpecificationMarkdown: "# x",
+        deliveryRequiresApproval: true,
+      }),
+    );
+    expect(store.getProject(p.id)!.settings.deliveryRequiresApproval).toBe(true);
+    expect(store.listEvents(p.id).some((e) => e.type === "decision.delivery")).toBe(true);
+    expect(store.listDocs(p.id).some((d) => d.path.startsWith("decisions/"))).toBe(true);
+  });
+
+  it("edits a task's acceptance criteria only while it is not running", () => {
+    const p = implementing();
+    const t = orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold", status: "READY", acceptanceCriteria: ["git history contains only c80bcb1"] });
+    const review = orch.addTask(p, { key: "scaffold-review1", type: "review", title: "Review", status: "PENDING", acceptanceCriteria: t.acceptanceCriteria, input: { targetTaskId: t.id } });
+    const done = orch.addTask(p, { key: "scaffold-review0", type: "review", title: "Old review", status: "COMPLETED", acceptanceCriteria: t.acceptanceCriteria, input: { targetTaskId: t.id } });
+    expect(orch.updateTaskCriteria(t.id, ["project builds"]).acceptanceCriteria).toEqual(["project builds"]);
+    expect(store.getTask(review.id)!.acceptanceCriteria).toEqual(["project builds"]);
+    expect(store.getTask(done.id)!.acceptanceCriteria).toEqual(["git history contains only c80bcb1"]);
+    orch.cancelTask(review.id);
+    orch.lease("w", 1);
+    expect(() => orch.updateTaskCriteria(t.id, ["x"])).toThrow(/running/);
+  });
+});

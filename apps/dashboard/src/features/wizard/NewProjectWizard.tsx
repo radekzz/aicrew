@@ -58,6 +58,7 @@ interface State {
   /** null = every connected MCP server; otherwise only these. */
   mcpServers: string[] | null;
   autoStart: boolean;
+  deliveryRequiresApproval: boolean;
 }
 
 const INITIAL: State = {
@@ -81,6 +82,7 @@ const INITIAL: State = {
   workflow: "standard",
   maxAcceptanceCycles: 2,
   autoStart: true,
+  deliveryRequiresApproval: false,
 };
 
 const isImage = (f: File) => f.type.startsWith("image/");
@@ -102,6 +104,7 @@ function buildInput(s: State): NewProjectInput {
       maxParallelTasks: s.maxParallelTasks,
       autonomy: { ...s.autonomy, maxAcceptanceCycles: s.maxAcceptanceCycles },
       commands,
+      deliveryRequiresApproval: s.deliveryRequiresApproval,
     },
     workflow: s.workflow,
     autoStart: s.autoStart,
@@ -553,6 +556,13 @@ function ExecutionStep({ s, set, setS }: { s: State; set: Setter; setS: (fn: (p:
             </span>
             <Switch checked={a.allowInstallScripts} onCheckedChange={(v) => setA("allowInstallScripts", v)} ariaLabel="Allow install scripts" />
           </label>
+          <label className="col-span-2 flex items-center justify-between gap-3 rounded-md border border-border-strong px-3 py-2">
+            <span>
+              <span className="block text-[13px]">Approve delivery before main changes</span>
+              <span className="block text-[11px] text-muted">The finished work stays on studio/integration until you click Approve delivery. Studio commits on studio/* branches are always allowed.</span>
+            </span>
+            <Switch checked={s.deliveryRequiresApproval} onCheckedChange={(v) => set("deliveryRequiresApproval", v)} ariaLabel="Approve delivery before main changes" />
+          </label>
         </div>
       </section>
 
@@ -602,6 +612,7 @@ function ReviewStep({ s }: { s: State }) {
     ["Workflow", s.workflow],
     ["Budgets", `${s.autonomy.maxTaskAttempts} attempts · ${s.autonomy.maxReviewCycles} review · ${s.autonomy.maxQualityCycles} quality cycles · ≤${s.autonomy.maxTasks} tasks · ${s.autonomy.agentTimeoutMinutes} min timeout`],
     ["Parallelism", `${s.maxParallelTasks} task(s) at once`],
+    ["Delivery", s.deliveryRequiresApproval ? "Waits for your approval before main changes" : "Automatic"],
     ["Start", s.autoStart ? "Immediately after creation" : "Saved as draft"],
   ];
   return (

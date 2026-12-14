@@ -191,11 +191,18 @@ export function taskPrompt(inp: PromptInputs): string {
   const limit = task.type === "planning" ? `${initialNote}\n\n${taskLimitText(project, replan, inp.tasks, task)}` : "";
   const code = ["implement", "docs", "repair", "conflict"].includes(task.type);
   const reportRule = code
-    ? "\n\nReport fields: `incomplete` lists only work you did NOT finish (it fails the attempt). Checks you could not run yourself go into `verificationPending` instead; the studio runs the project's checks independently after your turn."
+    ? "\n\nReport fields: `incomplete` lists only work you did NOT finish (it fails the attempt). Checks you could not run yourself go into `verificationPending` instead; the studio runs the project's checks independently after your turn. `needsUserDecision` lists, one question each, findings or requirements you cannot resolve without a decision by the user (e.g. two requirements contradict, or a finding asks for something the assignment forbids); leave it empty otherwise. A non-empty list stops the task and asks the user, so never use it for work you could do yourself."
     : "";
-  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit + reportRule + (code ? studioToolingNote(project.adapter) : "") });
+  const gitRule = GIT_RULE_TYPES.includes(task.type) ? `\n\n${STUDIO_GIT_RULE}` : "";
+  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit + reportRule + gitRule + (code ? studioToolingNote(project.adapter) : "") });
   return packContext(sections, CONTEXT_BUDGET);
 }
+
+/** Studio git mechanics are not the user's history: applies to analysis, planning, implementation and every review. */
+export const STUDIO_GIT_RULE =
+  "The studio's own commits on studio/* branches are infrastructure. User instructions about commits, pushes or git history refer to the user's own branches (main) and remotes, which the studio changes only at delivery. Never write acceptance criteria about studio branch history and never report studio commits as findings.";
+
+const GIT_RULE_TYPES: string[] = ["analysis", "architecture", "planning", "implement", "docs", "repair", "conflict", "review", "security-review", "visual-review", "acceptance"];
 
 /** Capabilities are matched exactly against what workers report; prose makes tasks unschedulable. */
 const CAPABILITY_RULE = `requiredCapabilities must contain ONLY tokens from this worker capability vocabulary: ${WORKER_CAPABILITIES.join(", ")}. Use the bare token (e.g. "unity", not "Unity 6000.3 editor at /Applications/..."); put versions, paths and licences in the text instead. Network access, a shell, documentation or image review are NOT capabilities; leave requiredCapabilities empty when no special tool is needed.`;
@@ -218,7 +225,7 @@ export function studioToolingNote(adapter: string | null): string {
 function deliverable(task: Task): string {
   switch (task.type) {
     case "analysis":
-      return "Analyse the assignment (and the existing repository, if any). Produce testable requirements with stable ids (R1, R2, ...) and acceptance criteria (AC1, AC2, ...) covering every must-have requirement, a concise product specification in Markdown, assumptions you made instead of asking the user, risks, and the project type. Keep scope achievable for a complete, high quality first delivery.";
+      return "Analyse the assignment (and the existing repository, if any). Produce testable requirements with stable ids (R1, R2, ...) and acceptance criteria (AC1, AC2, ...) covering every must-have requirement, a concise product specification in Markdown, assumptions you made instead of asking the user, risks, and the project type. Keep scope achievable for a complete, high quality first delivery. Set `deliveryRequiresApproval` to true when the assignment asks not to commit, not to push or not to change the main branch until the user says so (the studio then leaves main untouched until the user approves delivery), and state it in the assumptions; such an instruction is NOT an acceptance criterion.";
     case "architecture":
       return `Assess feasibility on the available tooling, choose the stack and adapter (one of: react, nodejs, react-native, python, dotnet, unity, unreal, blender, generic), and write architecture.md. Define NON-INTERACTIVE commands that will exist after scaffolding: install, build, test (unit+integration, must exit), lint, e2e (for web apps use Playwright with a webServer config on 127.0.0.1), preview (dev server printing its URL) and previewUrl if fixed. Record decisions as ADRs. List the skills and worker capabilities required. ${CAPABILITY_RULE} Time-box feasibility checks to a few quick commands (tool versions, \`npm view <pkg> version\`); do NOT scaffold or build prototype projects - implementation tasks will do that and the quality gates will verify it.`;
     case "planning":

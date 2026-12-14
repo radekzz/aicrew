@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backoffMs, extractJsonObject, failureFingerprint, normalizeCapabilities, normalizeCapability, packContext, redact, PlanOutput, slugify, WORKER_CAPABILITIES } from "@aicrew/shared";
-import { classifyProviderError, PROVIDER_LEVEL_FAILURES } from "@aicrew/provider-sdk";
+import { classifyProviderError, PROVIDER_LEVEL_FAILURES, type AgentStreamEvent } from "@aicrew/provider-sdk";
+import { ClaudeCodeProvider } from "@aicrew/providers";
 import { evaluateGates, routeProvider, withinSchedule, type RouteInput } from "@aicrew/orchestrator";
 import { Store } from "@aicrew/persistence";
 import { deliveredCommit } from "@aicrew/agent-runtime";
@@ -78,6 +79,9 @@ describe("provider error classification", () => {
   });
   it("parses retry-after hints", () => {
     expect(classifyProviderError("rate limit, try again in 2 hours", 1).retryAfterMs).toBe(7_200_000);
+  });
+  it("session_not_found is never a provider-level failure (no cooldown)", () => {
+    expect(PROVIDER_LEVEL_FAILURES.has("session_not_found")).toBe(false);
   });
   it("provider-level failures do not count as attempts but code bugs do", () => {
     expect(PROVIDER_LEVEL_FAILURES.has("rate_limited")).toBe(true);
@@ -436,5 +440,107 @@ describe("engine projects: the studio runs the tooling", () => {
     expect(deliveredCommit("new", ["a.cs"], "head")).toBe("new");
     expect(deliveredCommit(null, ["a.cs"], "head")).toBe("head");
     expect(deliveredCommit(null, [], "head")).toBeNull();
+  });
+});
+
+describe("Claude Code resume fallback", () => {
+  // A fake `claude` binary: refuses --resume like Claude Code does for an unknown session,
+  // otherwise succeeds with structured output. Every argv is appended to calls.log.
+  function fakeClaude(succeedFresh = true, mode: "cli" | "agent-text" = "cli") {
+    const dir = mkdtempSync(join(tmpdir(), "aicrew-fake-claude-"));
+    const bin = join(dir, "claude");
+    writeFileSync(
+      bin,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(join(dir, "calls.log"))}, JSON.stringify(args) + "\\n");
+const i = args.indexOf("--resume");
+if (i >= 0 && ${JSON.stringify(mode)} === "agent-text") {
+  // The agent worked (tool use) and its own text mentions the phrase: not a resume failure.
+  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "curl /api" } }] } }));
+  console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, session_id: "s", result: "No conversation found with session ID in the app's API response" }));
+  process.exit(1);
+}
+if (i >= 0) {
+  console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, session_id: "new-id", result: "No conversation found with session ID: " + args[i + 1], usage: { input_tokens: 5, output_tokens: 1 } }));
+  process.exit(1);
+}
+if (!${succeedFresh}) { console.log(JSON.stringify({ type: "result", subtype: "error", is_error: true, result: "compile error in src/x.ts" })); process.exit(1); }
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "fresh-session" }));
+console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "fresh-session", result: "ok", structured_output: { ok: true }, usage: { input_tokens: 100, output_tokens: 10 } }));
+`,
+    );
+    chmodSync(bin, 0o755);
+    return { dir, bin, calls: () => readFileSync(join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]) };
+  }
+  const request = (cwd: string, events: AgentStreamEvent[]) => ({
+    executionId: "e1",
+    cwd,
+    mode: "structured" as const,
+    systemPrompt: "system",
+    prompt: "full task prompt",
+    outputSchema: { type: "object" },
+    model: null,
+    timeoutMs: 30_000,
+    allowNetwork: false,
+    resumeSessionId: "3f605e7a-dead",
+    onEvent: (e: AgentStreamEvent) => events.push(e),
+  });
+
+  it("reruns once in a fresh session when the saved session is not found", async () => {
+    const f = fakeClaude();
+    try {
+      const events: AgentStreamEvent[] = [];
+      const r = await new ClaudeCodeProvider({ binary: f.bin }).execute(request(f.dir, events));
+      expect(r.status).toBe("succeeded");
+      expect(r.output).toEqual({ ok: true });
+      expect(r.sessionId).toBe("fresh-session");
+      const calls = f.calls();
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toContain("--resume");
+      expect(calls[1]).not.toContain("--resume");
+      expect(r.usage).toMatchObject({ inputTokens: 105, outputTokens: 11 }); // both runs counted
+      expect(events.some((e) => e.stream === "system" && e.text.includes("resume failed") && e.text.includes("starting a fresh session"))).toBe(true);
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("classifies a failing fresh run by its own error", async () => {
+    const f = fakeClaude(false);
+    try {
+      const r = await new ClaudeCodeProvider({ binary: f.bin }).execute(request(f.dir, []));
+      expect(r.status).toBe("failed");
+      expect(r.error).toContain("compile error");
+      expect(r.error).not.toMatch(/No conversation found/);
+      expect(r.failureClass).not.toBe("session_not_found");
+      expect(f.calls()).toHaveLength(2);
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not rerun when the phrase comes after the agent already worked", async () => {
+    const f = fakeClaude(true, "agent-text");
+    try {
+      const r = await new ClaudeCodeProvider({ binary: f.bin }).execute(request(f.dir, []));
+      expect(r.status).toBe("failed");
+      expect(r.failureClass).not.toBe("session_not_found");
+      expect(f.calls()).toHaveLength(1);
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not rerun without a resume request or when the time budget is spent", async () => {
+    const f = fakeClaude();
+    try {
+      const r = await new ClaudeCodeProvider({ binary: f.bin }).execute({ ...request(f.dir, []), timeoutMs: 1_000 });
+      expect(r.failureClass).toBe("session_not_found"); // explicit class, no cooldown in the engine
+      expect(f.calls()).toHaveLength(1);
+    } finally {
+      rmSync(f.dir, { recursive: true, force: true });
+    }
   });
 });

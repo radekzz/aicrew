@@ -197,6 +197,17 @@ const fold = (p: string) => (CASE_INSENSITIVE ? p.normalize("NFD").toLowerCase()
 
 const sbplString = (p: string) => `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
+/**
+ * Roslyn's shared compiler server (VBCSCompiler; used by Unity/Bee and `dotnet build`) listens on
+ * /tmp/<43-character base64url hash of user + compiler directory>: one socket per user, shared by
+ * every Unity editor and build. A sandboxed command must neither use another process's server (an
+ * unsandboxed user editor, or another run's server confined to another worktree: CS2011 "error
+ * opening response file") nor replace that socket with its own sandbox-confined server (breaking the
+ * user's editor). Denying exactly these paths makes the compiler fall back to in-process compilation
+ * (verified on macOS with Unity 6000.3's Roslyn). SBPL regexes have no {n}: the class is repeated.
+ */
+export const COMPILER_SERVER_SOCKET_REGEX = `^/private/tmp/${"[-_A-Za-z0-9]".repeat(43)}$`;
+
 export function seatbeltProfile(policy: SandboxPolicy): string {
   const writable = [
     ...policy.writablePaths,
@@ -232,6 +243,10 @@ export function seatbeltProfile(policy: SandboxPolicy): string {
     lines.push('(allow network-bind network-inbound (local ip "localhost:*"))');
     lines.push('(allow network* (remote unix-socket))');
   }
+  // Last, so no allow rule above re-opens them: never use or take over the per-user shared C#
+  // compiler server (see COMPILER_SERVER_SOCKET_REGEX).
+  lines.push(`(deny network-outbound (remote unix-socket (path-regex #"${COMPILER_SERVER_SOCKET_REGEX}")))`);
+  lines.push(`(deny file-write* (regex #"${COMPILER_SERVER_SOCKET_REGEX}"))`);
   return lines.join("\n");
 }
 

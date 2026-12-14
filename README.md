@@ -24,6 +24,19 @@ Then create a project in the dashboard, or:
 pnpm studio project create --name "Taskboard" --file examples/assignments/web-taskboard.md
 ```
 
+### Connect your providers
+
+The studio uses the AI coding CLIs **you** have installed and signed in to; nothing personal is preconfigured. Workers detect them automatically (at start, every 3 minutes and when you press **Re-detect** on the Providers page), and every provider that is installed and signed in is used without any configuration:
+
+| Provider | Install | Connect (run yourself, once) |
+|---|---|---|
+| Claude Code | `npm install -g @anthropic-ai/claude-code` | `claude`, then `/login` |
+| Codex | `npm install -g @openai/codex` | `codex login` |
+| OpenCode | `npm install -g opencode-ai` | `opencode auth login` (subscription only; enable with `STUDIO_OPENCODE_SUBSCRIPTION_CONFIRMED=1`) |
+| Ollama | https://ollama.com/download | `ollama pull <model>` |
+
+The studio never runs a login or handles your credentials. The dashboard shows a banner until at least one provider is available, and the Providers page has optional settings (disable a provider, default order, default model, Ollama host and per-role Ollama models). See [docs/user-guide.md](docs/user-guide.md#6-providers-and-subscriptions).
+
 ## Documentation
 
 | Document | Contents |

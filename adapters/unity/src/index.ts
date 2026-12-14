@@ -18,7 +18,7 @@ import {
   type ValidationReport,
 } from "@aicrew/project-sdk";
 import type { SandboxPolicy } from "@aicrew/security";
-import type { GateId } from "@aicrew/shared";
+import { TRANSIENT_ENVIRONMENT_FAILURE, type GateId } from "@aicrew/shared";
 
 // ---------------------------------------------------------------------------
 // Project inspection
@@ -223,6 +223,22 @@ export function analyzeUnityLog(log: string): { licensing: boolean; locked: bool
   };
 }
 
+/**
+ * C# compiler-server failure, not a code error: the compiler could not open Bee's response file
+ * (error CS2011 on Library/Bee/....rsp), e.g. because a shared Roslyn server confined to another
+ * sandbox answered. Only this exact signature is recognised.
+ */
+export function isSharedCompilerServerFailure(text: string): boolean {
+  return /error CS2011\b[^\n]*Library[\\/]Bee[\\/][^\n]*\.rsp2?\b/.test(text);
+}
+
+/** Turns a compiler-server failure into a blocked (environment) result; other results are returned as they are. */
+export function classifyUnityEnvironment<T extends CommandResult>(r: T, label: string, log = ""): T {
+  if (r.status !== "failed") return r;
+  if (!isSharedCompilerServerFailure(`${log}\n${r.outcome?.output ?? ""}`)) return r;
+  return { ...r, status: "blocked", summary: `${label}: ${TRANSIENT_ENVIRONMENT_FAILURE}: the C# compiler server could not open Unity's response files (error CS2011 on Library/Bee/*.rsp); not a code error` };
+}
+
 const q = (s: string) => `"${s.replace(/"/g, '\\"')}"`;
 
 function unityWritableDirs(): string[] {
@@ -329,6 +345,7 @@ export class UnityAdapter extends CommandAdapter {
     const log = readText(logFile) || r.outcome?.output || "";
     if (r.status === "blocked") return { ...r, log };
     const a = analyzeUnityLog(log);
+    if (isSharedCompilerServerFailure(log) || isSharedCompilerServerFailure(r.outcome?.output ?? "")) return { ...classifyUnityEnvironment({ ...r, status: "failed" }, label, log), log };
     if (a.licensing) return { ...r, log, status: "blocked", summary: `${label}: Unity licensing failed (no valid Unity Editor license on this worker; activate a license via Unity Hub)` };
     if (a.locked) return { ...r, log, status: "blocked", summary: `${label}: project is open in another Unity editor instance` };
     if (a.compilerFailure) {
@@ -345,7 +362,7 @@ export class UnityAdapter extends CommandAdapter {
 
   private async unityTests(ctx: AdapterContext, platform: "EditMode" | "PlayMode", command: string | null | undefined, override: string | null | undefined): Promise<TestReport> {
     const label = `${platform} tests`;
-    if (override) return runTests(this.unityContext(ctx, null), override, label);
+    if (override) return classifyUnityEnvironment(await runTests(this.unityContext(ctx, null), override, label), label);
     const { blocked } = await this.preflight(ctx);
     if (!command) return { status: "not_executed", summary: `no ${platform} test assembly found in this Unity project` };
     if (blocked) return blocked;
@@ -376,7 +393,7 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async typecheck(ctx: AdapterContext): Promise<ValidationReport> {
-    if (ctx.overrides?.typecheck) return runStep(this.unityContext(ctx, null), ctx.overrides.typecheck, "compile check");
+    if (ctx.overrides?.typecheck) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.typecheck, "compile check"), "compile check");
     const { caps, blocked } = await this.preflight(ctx);
     if (blocked) return blocked;
     const r = await this.runUnity(ctx, caps.commands.typecheck!, "compile check", this.paths(ctx.workspace, ctx.artifactsDir).compileLog);
@@ -385,7 +402,7 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async build(ctx: AdapterContext): Promise<CommandResult> {
-    if (ctx.overrides?.build) return runStep(this.unityContext(ctx, null), ctx.overrides.build, "build");
+    if (ctx.overrides?.build) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.build, "build"), "build");
     const { caps, blocked } = await this.preflight(ctx);
     if (blocked) return blocked;
     const p = this.paths(ctx.workspace, ctx.artifactsDir);
@@ -409,7 +426,7 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async lint(ctx: AdapterContext): Promise<ValidationReport> {
-    if (ctx.overrides?.lint) return runStep(this.unityContext(ctx, null), ctx.overrides.lint, "lint");
+    if (ctx.overrides?.lint) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.lint, "lint"), "lint");
     return { status: "not_applicable", summary: "no lint gate for Unity projects (compiler warnings are reported by the compile check)" };
   }
 

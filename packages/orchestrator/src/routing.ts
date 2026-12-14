@@ -1,4 +1,4 @@
-import type { AgentDefinition, ProviderStatus } from "@aicrew/shared";
+import { DEFAULT_PROVIDER_ORDER, isValidModelId, type AgentDefinition, type GlobalProviderSettings, type ProviderStatus } from "@aicrew/shared";
 import type { Store, Task, Worker } from "@aicrew/persistence";
 
 /** Static knowledge about providers used for routing (capabilities that matter for scheduling). */
@@ -27,6 +27,10 @@ export interface RouteInput {
   preferences: string[];
   disabled: string[];
   modelOverrides: Record<string, string>;
+  /** Installation-wide default model per provider (used when no project/role override applies). */
+  defaultModels?: Record<string, string>;
+  /** Installation-wide Ollama model per role. */
+  ollamaRoleModels?: Record<string, string>;
   needsVision?: boolean;
   /** The project has connected MCP servers: prefer providers that can use them (others still allowed). */
   needsMcp?: boolean;
@@ -96,11 +100,33 @@ export function routeProvider(input: RouteInput): RouteDecision | null {
       score += 15;
       reasons.push("light task suited for local model");
     }
-    const model = input.modelOverrides[role.id] ?? input.modelOverrides[task.type] ?? null;
-    candidates.push({ provider: ps.id, model: model && model.startsWith(`${ps.id}:`) ? model.slice(ps.id.length + 1) : null, score, reasons });
+    candidates.push({ provider: ps.id, model: pickModel(input, ps.id), score, reasons });
   }
   candidates.sort((a, b) => b.score - a.score);
   return candidates[0] ?? null;
+}
+
+/**
+ * Model for a provider: project override ("<provider>:<model>" per role or task type), then the
+ * installation's Ollama role model, then the installation's default model, else null (the provider's
+ * own default). Anything that is not a valid model id is ignored (it becomes a CLI argument).
+ */
+export function pickModel(input: Pick<RouteInput, "modelOverrides" | "defaultModels" | "ollamaRoleModels" | "role" | "task">, provider: string): string | null {
+  const o = input.modelOverrides[input.role.id] ?? input.modelOverrides[input.task.type] ?? null;
+  const fromProject = o && o.startsWith(`${provider}:`) ? o.slice(provider.length + 1) : null;
+  const fromRole = provider === "ollama" ? (input.ollamaRoleModels?.[input.role.id] ?? null) : null;
+  for (const m of [fromProject, fromRole, input.defaultModels?.[provider] ?? null]) if (m && isValidModelId(m)) return m;
+  return null;
+}
+
+/**
+ * Applies the installation's provider settings to a project's routing input: globally disabled
+ * providers are never used; a project that kept the default order follows the installation's order.
+ */
+export function effectiveProviderPrefs(project: { providerPreferences: string[]; disabledProviders: string[] }, g: GlobalProviderSettings): { preferences: string[]; disabled: string[] } {
+  const isDefault = project.providerPreferences.length === DEFAULT_PROVIDER_ORDER.length && project.providerPreferences.every((p, i) => p === DEFAULT_PROVIDER_ORDER[i]);
+  const preferences = isDefault && g.order.length ? [...g.order, ...DEFAULT_PROVIDER_ORDER.filter((p) => !g.order.includes(p))] : project.providerPreferences;
+  return { preferences, disabled: [...new Set([...project.disabledProviders, ...g.disabled])] };
 }
 
 export function routingContext(store: Store) {

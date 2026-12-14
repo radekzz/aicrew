@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import {
   classifyProviderError,
+  runWithFreshSessionFallback,
   commandVersion,
   JsonLineParser,
   spawnCli,
@@ -111,7 +112,12 @@ export class CodexProvider implements AIProvider {
     return args;
   }
 
-  async execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+  /** Runs the request; a resume of a session the CLI cannot find is repeated once in a fresh session. */
+  execute(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
+    return runWithFreshSessionFallback(req, (r) => this.executeOnce(r));
+  }
+
+  private async executeOnce(req: AgentExecutionRequest): Promise<AgentExecutionResult> {
     const started = Date.now();
     this.stats.executions++;
     const dir = mkdtempSync(join(tmpdir(), "aicrew-codex-"));
