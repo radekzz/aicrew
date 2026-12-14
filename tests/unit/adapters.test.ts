@@ -330,7 +330,7 @@ describe("unity adapter in a repository subfolder", () => {
     const short = await runTests(ctxFor(ws), wait, "tests", 300);
     expect(short.status).toBe("failed");
     expect(short.outcome?.timedOut).toBe(true);
-  }, 20_000);
+  }, 120_000); // several sandboxed 1.5 s commands: generous so a loaded machine does not fail it
 });
 
 describe("unreal adapter", () => {

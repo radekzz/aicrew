@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backoffMs, extractJsonObject, failureFingerprint, normalizeCapabilities, normalizeCapability, packContext, redact, PlanOutput, slugify, WORKER_CAPABILITIES } from "@aicrew/shared";
-import { classifyProviderError, PROVIDER_LEVEL_FAILURES, type AgentStreamEvent } from "@aicrew/provider-sdk";
+import { classifyProviderError, PROVIDER_LEVEL_FAILURES, runWithFreshSessionFallback, type AgentExecutionRequest, type AgentExecutionResult, type AgentStreamEvent } from "@aicrew/provider-sdk";
 import { ClaudeCodeProvider } from "@aicrew/providers";
 import { evaluateGates, routeProvider, withinSchedule, type RouteInput } from "@aicrew/orchestrator";
 import { Store } from "@aicrew/persistence";
@@ -534,9 +534,26 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
   });
 
   it("does not rerun without a resume request or when the time budget is spent", async () => {
+    // The budget rule itself, deterministically (no real process or clock involved).
+    const notFound = (durationMs: number): AgentExecutionResult => ({ status: "failed", output: null, text: "", sessionId: null, failureClass: "session_not_found", error: "No conversation found", retryAfterMs: null, usage: null, durationMs });
+    const runs: Array<{ resume: string | null; timeoutMs: number }> = [];
+    const stub = (durationMs: number) => async (r: AgentExecutionRequest) => {
+      runs.push({ resume: r.resumeSessionId ?? null, timeoutMs: r.timeoutMs });
+      return notFound(durationMs);
+    };
+    const base = request("/nonexistent", []) as AgentExecutionRequest;
+    await runWithFreshSessionFallback({ ...base, timeoutMs: 30_000 }, stub(25_500)); // 4.5 s left: spent
+    expect(runs).toHaveLength(1);
+    await runWithFreshSessionFallback({ ...base, resumeSessionId: null, timeoutMs: 30_000 }, stub(100)); // no resume requested
+    expect(runs).toHaveLength(2);
+    await runWithFreshSessionFallback({ ...base, timeoutMs: 30_000 }, stub(20_000)); // 10 s left: one fresh run with that budget
+    expect(runs.slice(2)).toEqual([{ resume: "3f605e7a-dead", timeoutMs: 30_000 }, { resume: null, timeoutMs: 10_000 }]);
+
+    // And through the real provider: a total budget of 5 s can never leave 5 s for a rerun, while it
+    // gives the fake CLI enough time to answer on a loaded machine (1 s made this test load-sensitive).
     const f = fakeClaude();
     try {
-      const r = await new ClaudeCodeProvider({ binary: f.bin }).execute({ ...request(f.dir, []), timeoutMs: 1_000 });
+      const r = await new ClaudeCodeProvider({ binary: f.bin }).execute({ ...request(f.dir, []), timeoutMs: 5_000 });
       expect(r.failureClass).toBe("session_not_found"); // explicit class, no cooldown in the engine
       expect(f.calls()).toHaveLength(1);
     } finally {

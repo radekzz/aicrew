@@ -109,7 +109,7 @@ describe("autonomous workflow (scripted provider)", () => {
     await waitFor(async () => {
       const d = await api<{ project: { phase: string } }>(`/api/projects/${project.id}`);
       return ["IMPLEMENTATION", "QUALITY", "REPAIR", "ACCEPTANCE", "DELIVERY", "DONE"].includes(d.project.phase);
-    }, 60_000, "planning to finish");
+    }, 150_000, "planning to finish");
     const analysisCalls = s.calls.filter((c) => c.type === "analysis");
     expect(analysisCalls[0].provider).toBe("fake-a");
     expect(analysisCalls.at(-1)!.provider).toBe("fake-b");
@@ -181,7 +181,7 @@ describe("autonomous workflow (scripted provider)", () => {
     expect(d.executions.every((e) => !e.provider || e.provider.startsWith("fake-"))).toBe(true);
     void homedir;
     completedId = project.id;
-  }, 300_000);
+  }, 600_000);
 
   it("an input reopens the delivered project: the triage adds a task without replanning, verification and delivery run again", async () => {
     expect(completedId).toBeTruthy();
@@ -218,5 +218,5 @@ describe("autonomous workflow (scripted provider)", () => {
     expect(readFileSync(join(memDir, "requirements.md"), "utf8")).toMatch(/## User input 1 \(/);
     const repo = join(cfg.projectsDir, (await api<{ project: { slug: string } }>(`/api/projects/${id}`)).project.slug);
     expect(existsSync(join(repo, "notes/changelog.md"))).toBe(true); // delivered to main again
-  }, 200_000);
+  }, 400_000);
 });

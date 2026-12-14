@@ -964,7 +964,13 @@ export class Orchestrator {
     const candidates = this.store.listTasksByStatus(["READY", "RETRYING"]).filter((t) => t.notBefore <= now);
     const projects = new Map<string, Project>();
     const activeByProject = new Map<string, number>();
-    for (const t of this.store.listLeasedTasks()) activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
+    // Integrations of one project are serialized (merge queue): the integration head cannot move
+    // between the validation of a combined state and its merge. The executor re-checks it anyway.
+    const integrating = new Set<string>();
+    for (const t of this.store.listLeasedTasks()) {
+      activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
+      if (t.type === "integrate") integrating.add(t.projectId);
+    }
     const rctx = routingContext(this.store);
     const globalProviders = this.providerSettings();
     /** projectId -> null (no planning live) or the ids still allowed to run (kept, merging work). */
@@ -996,6 +1002,7 @@ export class Orchestrator {
       if (task.type !== "bootstrap" && p.homeWorkerId && p.homeWorkerId !== workerId && !p.settings.gitRemote) continue;
       if (task.type === "bootstrap" && p.settings.homeWorkerId && p.settings.homeWorkerId !== workerId) continue;
       if (["integrate", "quality", "deliver", "preview"].includes(task.type) && p.homeWorkerId && p.homeWorkerId !== workerId) continue;
+      if (task.type === "integrate" && integrating.has(p.id)) continue;
       // Defensive: never start a task before its dependencies are done (whatever put it in READY).
       const unmet = task.dependencies.filter((k) => {
         const d = this.store.getTaskByKey(p!.id, k);
@@ -1138,6 +1145,7 @@ export class Orchestrator {
         projects.set(p.id, p);
       }
       activeByProject.set(p.id, (activeByProject.get(p.id) ?? 0) + 1);
+      if (task.type === "integrate") integrating.add(p.id);
       const fresh = this.store.getTask(task.id)!;
       out.push({
         executionId,
@@ -1159,6 +1167,9 @@ export class Orchestrator {
             cycle: fresh.cycle,
             // Read at lease time so a settings change before delivery still applies.
             ...(fresh.type === "deliver" ? { holdMain: p.settings.deliveryRequiresApproval && !p.counters.deliveryApprovedAt } : {}),
+            // Read at lease time: the commit whose studio validation passed last decides whether the
+            // branch may be merged without validating it again.
+            ...(fresh.type === "integrate" || fresh.type === "conflict" ? this.targetLeaseInput(fresh) : {}),
           },
         },
         project: {
@@ -1229,6 +1240,7 @@ export class Orchestrator {
       this.store.updateTask(task.id, { leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
     });
     this.cancelRequests.delete(executionId);
+    if (c.status !== "cancelled") this.recordBranchValidation(task.id, c);
 
     const fresh = this.store.getTask(task.id)!;
     const stalePlan = fresh.type === "planning" && fresh.status !== "CANCELLED" ? this.stalePlanReason(fresh) : null;
@@ -1573,7 +1585,9 @@ export class Orchestrator {
       case "repair":
       case "conflict": {
         // verificationPending / needsUserDecision default to [] for providers/outputs that predate them.
-        const report = ImplementationReport.parse({ verificationPending: [], needsUserDecision: [], ...out });
+        // studioWarnings is the worker's note about the validation (recorded on the target on completion), not part of the agent's report.
+        const { studioWarnings: _warnings, ...agentOut } = out;
+        const report = ImplementationReport.parse({ verificationPending: [], needsUserDecision: [], ...agentOut });
         if (report.needsUserDecision.length) {
           // Retrying cannot resolve a question only the user can answer: stop and ask instead of burning cycles.
           const target = task.input.targetTaskId ? this.mustTask(String(task.input.targetTaskId)) : task;
@@ -1669,6 +1683,39 @@ export class Orchestrator {
           this.store.updateTask(target.id, { status: "COMPLETED", completedAt: Date.now(), commitSha: (out.sha as string) ?? target.commitSha });
           this.store.resolveFindingsForTask(target.id);
           this.store.addEvent({ projectId: p.id, taskId: target.id, type: "integration.merged", level: "success", message: `${target.key} integrated (${String(out.sha ?? "").slice(0, 10)})` });
+        } else if (status === "validation_failed") {
+          // Merge queue: the task branch combined with the current integration head failed studio
+          // validation. Nothing was merged; the target (and its dependents) wait for a fix of the
+          // combined state, which goes through review and integration again.
+          if (out.environment === true) {
+            this.handleFailure(task, ex, { ...c, status: "failed", failureClass: "environment_failure", error: `${String(out.message ?? "studio validation blocked")}\n${truncateMiddle(String(out.validationOutput ?? ""), 4000)}` });
+            return;
+          }
+          // The full validation output stays in this task's result (and the fix task's input).
+          this.completeTask(task, c, { status, message: out.message, validationOutput: out.validationOutput });
+          const prior = this.store.listTasks(p.id).filter((t) => t.type === "conflict" && t.input.targetTaskId === target.id);
+          this.store.addEvent({ projectId: p.id, taskId: target.id, type: "integration.regression", level: "warn", message: `${target.key} combined with the integration branch fails studio validation; not integrated: ${truncateMiddle(String(out.message ?? ""), 300)}` });
+          // Regression fixes since the target was last blocked (blocking resets the count, so a
+          // resume or retry gets a fresh budget).
+          const current = this.mustTask(target.id);
+          const fixes = Number(current.input.regressionFixes ?? 0);
+          if (fixes >= p.settings.autonomy.maxReviewCycles) {
+            this.blockTask(current, `Combined with the integration branch, ${target.key} still fails studio validation after ${fixes} fix attempt(s): ${truncateMiddle(String(out.message ?? "studio validation failed"), 400)}`);
+            return;
+          }
+          this.store.updateTask(current.id, { input: { ...current.input, regressionFixes: fixes + 1 } });
+          this.addTask(p, {
+            key: `${target.key}-cf${prior.length + 1}`,
+            type: "conflict",
+            title: `Fix ${target.key} combined with the integration branch`,
+            description: `The integration branch was merged into ${target.branch} without conflicts, but the combined result fails the studio's validation (a regression from combining both sides). Fix the combined code in the task branch so the checks pass, keeping both sides' intended behaviour.`,
+            role: "integration-manager",
+            priority: target.priority + 10,
+            branch: target.branch,
+            baseBranch: target.baseBranch,
+            requiredCaps: target.requiredCaps,
+            input: { targetTaskId: target.id, worktreeKey: target.input.worktreeKey ?? target.key, combinationFailure: String(out.validationOutput ?? out.message ?? "") },
+          });
         } else if (status === "conflict") {
           this.completeTask(task, c, out);
           const n = this.store.listTasks(p.id).filter((t) => t.type === "conflict" && t.input.targetTaskId === target.id).length + 1;
@@ -1923,6 +1970,54 @@ export class Orchestrator {
     });
   }
 
+  /**
+   * Remembers the latest studio validation of a task branch on its work target: the commit and
+   * whether it passed. Code tasks report it with their gates (success or validation failure); an
+   * integration reports a failed combined state.
+   */
+  private recordBranchValidation(taskId: string, c: ExecutionCompletion): void {
+    const task = this.store.getTask(taskId);
+    // Gates are present only when the studio validated (code tasks; integrations that had to validate).
+    if (!task || !c.gates.length || !(CODE_TYPES.includes(task.type) || task.type === "integrate")) return;
+    const target = task.input.targetTaskId ? this.store.getTask(String(task.input.targetTaskId)) : task;
+    if (!target) return;
+    const out = (c.output ?? {}) as Record<string, unknown>;
+    const input: Record<string, unknown> = { ...target.input };
+    // Side effects of the validation the studio undid (uncommitted companion files, rewritten files):
+    // shown to the next agent working on the branch and to its reviewer; cleared by a clean validation.
+    const warnings = typeof out.studioWarnings === "string" && out.studioWarnings ? out.studioWarnings : null;
+    if (warnings) {
+      input.studioWarnings = warnings;
+      if (warnings !== target.input.studioWarnings) {
+        this.store.addEvent({ projectId: task.projectId, taskId: target.id, type: "validation.warning", level: "warn", message: `${target.key}: ${truncateMiddle(warnings.split("\n")[0], 300)}` });
+      }
+    } else delete input.studioWarnings;
+    // Only blocked gates (missing tooling) say nothing about the code: no validation result is recorded.
+    const environment = c.failureClass === "environment_failure" || out.environment === true;
+    if (c.commit && !environment) {
+      let passed: boolean | null = null;
+      if (CODE_TYPES.includes(task.type)) passed = c.status === "succeeded";
+      else if (out.status === "validation_failed") passed = false;
+      if (passed !== null) input.branchValidation = { commit: c.commit, passed, at: Date.now() };
+    }
+    this.store.updateTask(target.id, { input });
+  }
+
+  /**
+   * Lease input of integrate and conflict tasks, from the target's latest studio validation: for an
+   * integration the commit that passed (merged without validating again when it is the branch head),
+   * for a conflict task the commit that failed (not validated again, the agent fixes it directly).
+   * docsOnly: a docs target is validated with the docs subset.
+   */
+  private targetLeaseInput(task: Task): Record<string, unknown> {
+    const target = this.store.getTask(String(task.input.targetTaskId ?? ""));
+    const bv = target?.input.branchValidation as { commit?: unknown; passed?: unknown } | undefined;
+    const commit = typeof bv?.commit === "string" ? bv.commit : null;
+    const docsOnly = target?.type === "docs";
+    if (task.type === "integrate") return { validatedCommit: bv?.passed === true ? commit : null, docsOnly };
+    return { failedCommit: bv?.passed === false ? commit : null, docsOnly };
+  }
+
   private requestIntegration(p: Project, target: Task): void {
     const n = this.store.listTasks(p.id).filter((t) => t.type === "integrate" && t.input.targetTaskId === target.id).length + 1;
     this.store.updateTask(target.id, { status: "TESTING" });
@@ -1933,6 +2028,8 @@ export class Orchestrator {
       priority: target.priority + 30,
       branch: target.branch,
       baseBranch: target.baseBranch,
+      // Integration validates combined states with the project's tooling: same worker requirements.
+      requiredCaps: target.requiredCaps,
       input: { targetTaskId: target.id, worktreeKey: target.input.worktreeKey ?? target.key },
     });
   }
@@ -2230,6 +2327,13 @@ export class Orchestrator {
 
   private blockTask(task: Task, reason: string): void {
     this.store.updateTask(task.id, { status: "BLOCKED", blockedReason: reason, leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+    const latest = this.store.getTask(task.id);
+    if (latest && latest.input.regressionFixes !== undefined) {
+      // The merge-queue fix budget counts from the last block: a resume or retry starts it afresh.
+      const input: Record<string, unknown> = { ...latest.input };
+      delete input.regressionFixes;
+      this.store.updateTask(task.id, { input });
+    }
     this.store.addEvent({ projectId: task.projectId, taskId: task.id, type: "task.blocked", level: "error", message: `${task.key} blocked: ${truncateMiddle(reason, 400)}` });
     if (task.type === TRIAGE) {
       const inp = this.store.getInput(String(task.input.inputId ?? ""));

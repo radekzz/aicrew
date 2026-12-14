@@ -270,6 +270,24 @@ export function taskPrompt(inp: PromptInputs): string {
   }
   if (typeof input.strategyNote === "string") sections.push({ title: "Strategy change required", priority: 0, content: input.strategyNote });
   if (typeof input.gateEvidence === "string") sections.push({ title: "Quality gate evidence", priority: 0, content: input.gateEvidence, minChars: 6000 });
+  // Side effects of the last studio validation of the branch (the target's, for helper tasks).
+  const branchOwner = input.targetTaskId ? inp.tasks.find((t) => t.id === input.targetTaskId) : task;
+  const studioWarnings = branchOwner?.input.studioWarnings;
+  if (typeof studioWarnings === "string" && studioWarnings && ["implement", "docs", "repair", "conflict", "review"].includes(task.type)) {
+    sections.push({
+      title: "Studio validation warnings for this branch",
+      priority: 0,
+      content: `${
+        task.type === "review"
+          ? "These warnings are informational. You may report a blocking finding ONLY for files under \"Companion files missing from the branch\" whose required content is given there, when the branch still does not commit them and nothing on the branch, in its documentation or in the implementer's notes explains that they are intentionally not committed. Never report a finding (blocking or not) for \"Tracked files rewritten by the validation\": the studio restores them and they cannot be fixed by review."
+          : "Companion files missing from the branch: commit them with the generated content shown if they belong in the repository (or explain in your notes why they intentionally are not committed). Tracked files rewritten by the validation: commit the rewritten form (diff shown) only if it is the intended canonical form of the file; otherwise leave the file as it is."
+      }\n\n${untrusted("studio validation warnings", truncateMiddle(studioWarnings, 16_000))}`,
+      minChars: 2000,
+    });
+  }
+  if (typeof input.combinationFailure === "string" && input.combinationFailure) {
+    sections.push({ title: "Studio validation of your branch combined with the integration branch failed", priority: 0, content: untrusted("validation output", truncateMiddle(input.combinationFailure, 12_000)), minChars: 3000 });
+  }
   if (Array.isArray(input.conflicts)) sections.push({ title: "Merge conflicts", priority: 0, content: `Conflicting files:\n${(input.conflicts as string[]).map((c) => `- ${c}`).join("\n")}` });
 
   sections.push({ title: "Runtime context", priority: 0, content: RUNTIME_CONTEXT_MARKER, minChars: RUNTIME_CONTEXT_MARKER.length });
@@ -323,7 +341,7 @@ function deliverable(task: Task): string {
     case "repair":
       return "Identify the root cause of the failure/findings and fix it properly (no test deletion, no suppression, no mocks in production code). Add or update regression tests that would have caught the problem. Run the relevant checks, then return the implementation report including the root cause.";
     case "conflict":
-      return "The integration branch has been merged into your branch and left conflict markers. Resolve every conflict so both sides' intended behaviour is preserved, make sure the project builds and tests pass, then return the implementation report.";
+      return "The integration branch has been merged into your branch. Either it left conflict markers, or it merged cleanly but the combined result fails the studio's validation (see the validation output). Resolve every conflict and fix the combined code so both sides' intended behaviour is preserved, make sure the project builds and tests pass, then return the implementation report.";
     case "review":
       return "Review the diff below against the task's acceptance criteria, the architecture and the project's requirements. Inspect surrounding code as needed. Approve only if there are no blocking findings.";
     case "security-review":

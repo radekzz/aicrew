@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -100,11 +100,16 @@ describe("worker interruption and leases (Scenario E)", () => {
   });
 
   it("heartbeats keep leases alive and tell workers to cancel superseded executions", async () => {
+    // A controlled clock: real timers made this depend on the machine's load (a late timer let the
+    // 300 ms lease expire between heartbeats). Three 150 ms steps still outlive one TTL.
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    onTestFinished(() => clock.mockRestore());
     orch.registerWorker(worker("w1", ["git"]));
     newProject();
     const [l] = orch.lease("w1", 1);
     for (let i = 0; i < 3; i++) {
-      await new Promise((r) => setTimeout(r, 150));
+      now += 150;
       const hb = orch.heartbeat({ workerId: "w1", resources: worker("w1", []).resources!, runningExecutions: [l.executionId, "exe_unknown"], draining: false });
       expect(hb.cancel).toEqual(["exe_unknown"]);
       orch.tick();

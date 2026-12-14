@@ -323,7 +323,8 @@ export async function isAncestor(repo: string, ref: string, of: string): Promise
 }
 
 export interface MergeOutcome {
-  status: "merged" | "already-merged" | "conflict" | "error";
+  /** stale: `requireUpToDate` was set and the integration branch has commits the task branch lacks. */
+  status: "merged" | "already-merged" | "conflict" | "error" | "stale";
   sha: string | null;
   conflicts: string[];
   message: string;
@@ -334,11 +335,16 @@ export interface MergeOutcome {
  * worktree). Idempotent: an already merged branch is reported, not re-merged.
  * On conflict the merge is aborted and the conflicting files are returned.
  */
-export async function mergeIntoIntegration(layout: RepoLayout, branch: string, message: string): Promise<MergeOutcome> {
+export async function mergeIntoIntegration(layout: RepoLayout, branch: string, message: string, opts: { requireUpToDate?: boolean } = {}): Promise<MergeOutcome> {
   return withRepoLock(layout.repoPath, async () => {
     const wt = layout.integrationPath;
     if (await isAncestor(wt, branch, "HEAD")) {
       return { status: "already-merged", sha: await headSha(wt), conflicts: [], message: `${branch} already integrated` };
+    }
+    // Merge queue: only a branch that already contains the integration head (so the merge result is
+    // exactly the tree that was validated on the task branch) may be merged. Checked under the lock.
+    if (opts.requireUpToDate && !(await isAncestor(wt, "HEAD", branch))) {
+      return { status: "stale", sha: null, conflicts: [], message: `the integration branch moved; ${branch} no longer contains its head` };
     }
     // Never merge on top of a dirty integration tree.
     if (await isDirty(wt)) await gitOk(wt, ["reset", "--hard", "HEAD"]);
@@ -363,6 +369,67 @@ export async function mergeIntegrationIntoTask(taskWorktree: string, repoForLock
     const conflicts = (await git(taskWorktree, ["diff", "--name-only", "--diff-filter=U"])).out.split("\n").filter(Boolean);
     return { conflicts, clean: false };
   });
+}
+
+/**
+ * Merge queue step: brings the integration branch into a reviewed task branch so the combined state
+ * can be validated before it reaches the integration branch. Uncommitted leftovers in the worktree are
+ * not part of the reviewed work: they are saved to refs/studio/abandoned/<key>-<time> and removed.
+ * On conflict the merge is aborted and the branch is left unchanged.
+ */
+export async function mergeIntegrationForValidation(taskWorktree: string, repoForLock: string): Promise<{ clean: boolean; conflicts: string[]; abandonedRef?: string; message: string }> {
+  return withRepoLock(repoForLock, async () => {
+    const abandonedRef = await setAsideLeftovers(taskWorktree);
+    const r = await git(taskWorktree, ["merge", "--no-ff", "--no-edit", INTEGRATION_BRANCH]);
+    if (r.code === 0) return { clean: true, conflicts: [], abandonedRef, message: r.out.slice(-500) };
+    const conflicts = await unmergedFiles(taskWorktree);
+    await git(taskWorktree, ["merge", "--abort"]);
+    return { clean: false, conflicts, abandonedRef, message: r.out.slice(-2000) };
+  });
+}
+
+/**
+ * Makes a task worktree exactly its committed head: an unfinished merge is aborted, uncommitted
+ * leftovers (not part of the reviewed work) are saved to refs/studio/abandoned/<key>-<time> and
+ * removed. Ignored files (caches, node_modules) stay. Returns the backup ref, if any.
+ */
+export async function cleanTaskWorktree(taskWorktree: string, repoForLock: string): Promise<string | undefined> {
+  return withRepoLock(repoForLock, () => setAsideLeftovers(taskWorktree));
+}
+
+async function setAsideLeftovers(taskWorktree: string): Promise<string | undefined> {
+  if (await mergeInProgress(taskWorktree)) await git(taskWorktree, ["merge", "--abort"]);
+  if (!(await isDirty(taskWorktree))) return undefined;
+  await gitOk(taskWorktree, ["add", "-A"]);
+  const tree = await gitOk(taskWorktree, ["write-tree"]);
+  const sha = await gitOk(taskWorktree, ["commit-tree", tree, "-p", "HEAD", "-m", "studio: uncommitted leftovers found before integration"]);
+  const branch = (await git(taskWorktree, ["rev-parse", "--abbrev-ref", "HEAD"])).out;
+  const key = branch.replace(/^studio\/task\//, "").replace(/[^A-Za-z0-9._-]/g, "-") || "task";
+  const abandonedRef = `refs/studio/abandoned/${key}-${Date.now()}`;
+  await gitOk(taskWorktree, ["update-ref", abandonedRef, sha]);
+  await gitOk(taskWorktree, ["reset", "-q", "--hard", "HEAD"]);
+  await gitOk(taskWorktree, ["clean", "-q", "-fd"]);
+  return abandonedRef;
+}
+
+/** Untracked, not ignored files of a worktree (paths relative to it). */
+export async function untrackedFiles(worktree: string): Promise<string[]> {
+  return (await git(worktree, ["ls-files", "-z", "--others", "--exclude-standard"])).out.split("\0").filter(Boolean);
+}
+
+/** Tracked files of a worktree (paths relative to it). */
+export async function trackedFiles(worktree: string): Promise<string[]> {
+  return (await git(worktree, ["ls-files", "-z"])).out.split("\0").filter(Boolean);
+}
+
+/** Tracked files whose worktree or staged content differs from HEAD (incl. deleted ones). */
+export async function modifiedTrackedFiles(worktree: string): Promise<string[]> {
+  return (await git(worktree, ["diff", "--name-only", "-z", "HEAD"])).out.split("\0").filter(Boolean);
+}
+
+/** Restores the given tracked files to their HEAD content (worktree and index). */
+export async function restoreTrackedFiles(worktree: string, files: string[]): Promise<void> {
+  for (let i = 0; i < files.length; i += 100) await gitOk(worktree, ["checkout", "-q", "HEAD", "--", ...files.slice(i, i + 100)]);
 }
 
 async function mergeInProgress(worktree: string): Promise<boolean> {
