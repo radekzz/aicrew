@@ -63,7 +63,7 @@ Honest list of what is limited, unverified or blocked. "Unverified" means implem
 
 ## Orchestration
 
-- Limits are deliberately conservative (`maxTasks` 24, 3 review cycles, 4 quality cycles in the standard workflow). Large projects may end BLOCKED with a precise blocker report rather than looping; raise limits (workflow `thorough` or settings) and **Resume**.
+- Limits are deliberately conservative (`maxTasks` 24, 3 review cycles, 4 quality cycles in the standard workflow). Large projects may end BLOCKED with a precise blocker report rather than looping; raise limits (workflow `thorough` or settings) and **Resume**. The planner is told the `maxTasks` limit (on a replan: the remaining capacity after still-open implementation/docs tasks) and a plan above it is rejected; if planning still blocks on the limit, raise **Max tasks** in the project's Settings dialog, then **Resume** or **Replan**.
 - Replanning after blocked work happens once automatically; afterwards the project blocks and waits for you.
 - Visual review quality depends on the provider's ability to read screenshot files.
 

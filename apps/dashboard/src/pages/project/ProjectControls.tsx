@@ -170,8 +170,9 @@ function SettingsDialog({ project: p, onClose }: { project: ProjectSummary; onCl
   const [order, setOrder] = useState<string[]>(initialOrder);
   const [disabled, setDisabled] = useState<string[]>(s.disabledProviders ?? []);
   const [parallel, setParallel] = useState(s.maxParallelTasks);
+  const [maxTasks, setMaxTasks] = useState(s.autonomy.maxTasks);
   const save = useAction({
-    fn: () => api.patch(`/api/projects/${p.id}/settings`, { providerPreferences: order, disabledProviders: disabled, maxParallelTasks: parallel }),
+    fn: () => api.patch(`/api/projects/${p.id}/settings`, { providerPreferences: order, disabledProviders: disabled, maxParallelTasks: parallel, autonomy: { maxTasks } }),
     success: "Settings saved - applied to newly scheduled tasks",
     invalidate: [["project", p.id], ["overview"]],
     onSuccess: onClose,
@@ -200,8 +201,13 @@ function SettingsDialog({ project: p, onClose }: { project: ProjectSummary; onCl
             <Label htmlFor="max-par">Max parallel tasks</Label>
             <Input id="max-par" type="number" min={1} max={16} value={parallel} onChange={(e) => setParallel(Math.max(1, Math.min(16, Math.round(Number(e.target.value) || 1))))} className="font-mono" />
           </div>
+          <div className="max-w-48">
+            <Label htmlFor="max-tasks">Max tasks</Label>
+            <Input id="max-tasks" type="number" min={1} max={200} value={maxTasks} onChange={(e) => setMaxTasks(Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1))))} className="font-mono" />
+            <FieldHint>Caps planner output. After raising it, Resume or Replan a blocked project.</FieldHint>
+          </div>
           <div className="rounded-md border border-border bg-[#0a101b] p-3 text-[11.5px] text-muted">
-            Autonomy budgets: {s.autonomy.maxTaskAttempts} attempts/task · {s.autonomy.maxReviewCycles} review cycles · {s.autonomy.maxQualityCycles} quality cycles · ≤{s.autonomy.maxTasks} tasks · {s.autonomy.agentTimeoutMinutes} min agent timeout · network {s.autonomy.allowNetworkForAgents ? "allowed" : "blocked"}
+            Autonomy budgets: {s.autonomy.maxTaskAttempts} attempts/task · {s.autonomy.maxReviewCycles} review cycles · {s.autonomy.maxQualityCycles} quality cycles · {s.autonomy.agentTimeoutMinutes} min agent timeout · network {s.autonomy.allowNetworkForAgents ? "allowed" : "blocked"}
           </div>
         </div>
       </DialogContent>

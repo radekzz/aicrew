@@ -37,7 +37,7 @@ import { selectSkills } from "@aicrew/skills-engine";
 import type { Catalog } from "./catalog.ts";
 import { ProjectMemory } from "./memory.ts";
 import { routeProvider, routingContext } from "./routing.ts";
-import { systemPrompt, taskPrompt } from "./prompts.ts";
+import { countOpenPlannedTasks, systemPrompt, taskPrompt } from "./prompts.ts";
 import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
 import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
 
@@ -1059,7 +1059,7 @@ export class Orchestrator {
     const max = p.settings.autonomy.maxTasks;
     const workTasks = plan.tasks;
     // Replans are limited by the work still open, not by what was already delivered.
-    const activeExisting = existing.filter((t) => ["implement", "docs"].includes(t.type) && !TERMINAL.includes(t.status)).length;
+    const activeExisting = countOpenPlannedTasks(existing);
     if (workTasks.length === 0 && !isReplan) throw new Error("Plan contains no tasks");
     if (workTasks.length + (isReplan ? activeExisting : 0) > max) {
       throw new Error(`Plan has ${workTasks.length} tasks; the project limit is ${max}. Merge related work into fewer, larger tasks.`);

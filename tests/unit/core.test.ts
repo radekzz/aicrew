@@ -293,3 +293,28 @@ describe("read-deny list has no silent caps", () => {
     }
   });
 });
+
+describe("planning prompt task limit", () => {
+  it("states maxTasks for an initial plan and the remaining capacity for a replan", async () => {
+    const { ProjectSettings } = await import("@aicrew/shared");
+    const { taskPrompt } = await import("@aicrew/orchestrator");
+    type Inputs = Parameters<typeof taskPrompt>[0];
+    const settings = ProjectSettings.parse({ autonomy: { maxTasks: 10 } });
+    const project = { name: "p", repoOrigin: "new", adapter: null, assignment: "Build an app", settings } as unknown as Inputs["project"];
+    const mk = (key: string, type: string, status: string, input: Record<string, unknown> = {}) =>
+      ({ key, type, status, input, title: key, description: "", role: null, acceptanceCriteria: [], dependencies: [], blockedReason: null }) as unknown as Inputs["task"];
+    const base = { project, docs: {}, criteria: [], previousFailures: [], references: [], lessons: [] };
+
+    const initial = taskPrompt({ ...base, task: mk("plan", "planning", "RUNNING"), tasks: [] });
+    expect(initial).toContain("at most 10 tasks");
+
+    const existing = [mk("a", "implement", "COMPLETED"), mk("b", "implement", "READY"), mk("c", "docs", "QUEUED"), mk("d", "implement", "BLOCKED"), mk("e", "review", "READY")];
+    const replan = taskPrompt({ ...base, task: mk("replan-1", "planning", "RUNNING", { replan: true }), tasks: existing });
+    expect(replan).toContain("2 implementation/docs tasks are still open");
+    expect(replan).toContain("at most 8 new tasks");
+
+    const full = Array.from({ length: 10 }, (_, i) => mk(`t${i}`, "implement", "READY"));
+    const none = taskPrompt({ ...base, task: mk("replan-2", "planning", "RUNNING", { replan: true }), tasks: full });
+    expect(none).toContain("no new tasks may be added");
+  });
+});

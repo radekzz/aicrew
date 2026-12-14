@@ -1,4 +1,4 @@
-import { packContext, truncateMiddle, type AgentDefinition, type ContextSection } from "@aicrew/shared";
+import { packContext, truncateMiddle, TERMINAL_TASK_STATUSES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
 import type { CriterionRow, FindingRow, Project, Task } from "@aicrew/persistence";
 import type { Skill } from "@aicrew/skills-engine";
 import { UNTRUSTED_CONTENT_NOTICE, untrusted } from "@aicrew/security";
@@ -57,6 +57,20 @@ export interface PromptInputs {
   previousFailures: Array<{ attempt: number; provider: string | null; failureClass: string | null; error: string | null }>;
   references: Array<{ name: string; content: string }>;
   lessons: string[];
+}
+
+/** Implement/docs tasks that are still open; a replan's new tasks share the `maxTasks` budget with them. */
+export function countOpenPlannedTasks(tasks: Task[]): number {
+  return tasks.filter((t) => (t.type === "implement" || t.type === "docs") && !TERMINAL_TASK_STATUSES.includes(t.status)).length;
+}
+
+function taskLimitText(project: Project, tasks: Task[], isReplan: boolean): string {
+  const max = project.settings.autonomy.maxTasks;
+  if (!isReplan) return `HARD LIMIT: the plan may contain at most ${max} tasks. A plan with more tasks is rejected; merge related work into fewer, larger tasks.`;
+  const open = countOpenPlannedTasks(tasks);
+  const capacity = max - open;
+  if (capacity <= 0) return `HARD LIMIT: the project limit is ${max} tasks and ${open} implementation/docs tasks are still open, so no new tasks may be added; only cancel obsolete tasks (cancelTaskKeys). Any new task causes rejection.`;
+  return `HARD LIMIT: the project limit is ${max} tasks and ${open} implementation/docs tasks are still open, so this replan may add at most ${capacity} new tasks. Exceeding it causes rejection; merge related work into fewer, larger tasks.`;
 }
 
 /** Builds the task prompt with context budgeting; only relevant memory is included. */
@@ -131,7 +145,8 @@ export function taskPrompt(inp: PromptInputs): string {
   if (Array.isArray(input.conflicts)) sections.push({ title: "Merge conflicts", priority: 0, content: `Conflicting files:\n${(input.conflicts as string[]).map((c) => `- ${c}`).join("\n")}` });
 
   sections.push({ title: "Runtime context", priority: 0, content: RUNTIME_CONTEXT_MARKER, minChars: RUNTIME_CONTEXT_MARKER.length });
-  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) });
+  const limit = task.type === "planning" ? `\n\n${taskLimitText(project, inp.tasks, Boolean(input.replan))}` : "";
+  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit });
   return packContext(sections, CONTEXT_BUDGET);
 }
 
