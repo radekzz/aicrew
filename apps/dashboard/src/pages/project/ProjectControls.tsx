@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router";
-import { Ban, CheckCheck, Download, GitBranchPlus, Loader2, Pause, Play, RotateCcw, Settings2, Trash2 } from "lucide-react";
+import { Ban, CheckCheck, Download, GitBranchPlus, Loader2, MessageSquarePlus, Pause, Play, RotateCcw, Settings2, Trash2 } from "lucide-react";
 import { api, downloadAuthenticated } from "@/lib/api";
 import { useAction } from "@/lib/queries";
 import { KNOWN_PROVIDERS, type ProjectSummary } from "@/lib/types";
@@ -12,12 +12,15 @@ import { FieldHint, Input, Label, Textarea } from "@/components/ui/input";
 import { Tooltip } from "@/components/ui/tooltip";
 import { Switch } from "@/components/ui/switch";
 import { ProviderOrderEditor } from "@/components/shared/ProviderOrderEditor";
+import { LineListInput } from "@/components/shared/ListInputs";
+import { AddInputDialog } from "./ProjectInputs";
 
 export function ProjectControls({ project: p }: { project: ProjectSummary }) {
   const key = [["project", p.id], ["overview"]];
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [replanOpen, setReplanOpen] = useState(false);
+  const [inputOpen, setInputOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const navigate = useNavigate();
@@ -80,6 +83,13 @@ export function ProjectControls({ project: p }: { project: ProjectSummary }) {
           </Button>
         </Tooltip>
       )}
+      {p.status !== "cancelled" && (
+        <Tooltip content="Give the crew new requirements, changes or answers; running work continues and an agent triages the input.">
+          <Button size="sm" variant="outline" onClick={() => setInputOpen(true)}>
+            <MessageSquarePlus /> Add input
+          </Button>
+        </Tooltip>
+      )}
       {!finished && p.status !== "draft" && (
         <Button size="sm" variant="outline" onClick={() => setReplanOpen(true)}>
           <GitBranchPlus /> Replan
@@ -138,6 +148,7 @@ export function ProjectControls({ project: p }: { project: ProjectSummary }) {
         </DialogContent>
       </Dialog>
 
+      {inputOpen && <AddInputDialog projectId={p.id} projectStatus={p.status} onClose={() => setInputOpen(false)} />}
       {replanOpen && <ReplanDialog projectId={p.id} onClose={() => setReplanOpen(false)} />}
       {settingsOpen && <SettingsDialog project={p} onClose={() => setSettingsOpen(false)} />}
     </div>
@@ -182,9 +193,17 @@ function SettingsDialog({ project: p, onClose }: { project: ProjectSummary; onCl
   const [parallel, setParallel] = useState(s.maxParallelTasks);
   const [maxTasks, setMaxTasks] = useState(s.autonomy.maxTasks);
   const [approval, setApproval] = useState(Boolean(s.deliveryRequiresApproval));
+  const [constraints, setConstraints] = useState<string[]>(s.constraints ?? []);
   const save = useAction({
     fn: () =>
-      api.patch(`/api/projects/${p.id}/settings`, { providerPreferences: order, disabledProviders: disabled, maxParallelTasks: parallel, autonomy: { maxTasks }, deliveryRequiresApproval: approval }),
+      api.patch(`/api/projects/${p.id}/settings`, {
+        providerPreferences: order,
+        disabledProviders: disabled,
+        maxParallelTasks: parallel,
+        autonomy: { maxTasks },
+        deliveryRequiresApproval: approval,
+        constraints: constraints.map((c) => c.trim()).filter(Boolean),
+      }),
     success: "Settings saved - applied to newly scheduled tasks",
     invalidate: [["project", p.id], ["overview"]],
     onSuccess: onClose,
@@ -217,6 +236,11 @@ function SettingsDialog({ project: p, onClose }: { project: ProjectSummary; onCl
             <Label htmlFor="max-tasks">Max tasks</Label>
             <Input id="max-tasks" type="number" min={1} max={200} value={maxTasks} onChange={(e) => setMaxTasks(Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1))))} className="font-mono" />
             <FieldHint>Caps planner output. After raising it, Resume or Replan a blocked project.</FieldHint>
+          </div>
+          <div>
+            <Label>Constraints</Label>
+            <LineListInput value={constraints} onChange={setConstraints} placeholder="e.g. No external runtime dependencies" addLabel="Add" />
+            <FieldHint>Shown to every agent in its prompt from the next task on.</FieldHint>
           </div>
           <label className="flex items-center justify-between gap-3 rounded-md border border-border-strong px-3 py-2">
             <span>

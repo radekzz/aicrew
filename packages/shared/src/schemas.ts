@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { inputAttachmentNameProblem } from "./attachment-names.ts";
 
 // ---------------------------------------------------------------------------
 // Enumerations
@@ -57,6 +58,8 @@ export const AGENT_TASK_TYPES = [
   "security-review",
   "visual-review",
   "retrospective",
+  /** Triage of a user input added to a running or finished project (see ProjectInputRecord). */
+  "input-triage",
 ] as const;
 export const SYSTEM_TASK_TYPES = ["bootstrap", "integrate", "quality", "deliver", "preview"] as const;
 export const TaskType = z.enum([...AGENT_TASK_TYPES, ...SYSTEM_TASK_TYPES]);
@@ -233,6 +236,88 @@ export const NewProjectInput = z.object({
   autoStart: z.boolean().default(true),
 });
 export type NewProjectInput = z.infer<typeof NewProjectInput>;
+
+// ---------------------------------------------------------------------------
+// User inputs added to an existing project ("Add input")
+// ---------------------------------------------------------------------------
+
+export const PROJECT_INPUT_STATUSES = ["pending", "triaging", "applied", "needs_decision", "failed", "superseded"] as const;
+export const ProjectInputStatus = z.enum(PROJECT_INPUT_STATUSES);
+export type ProjectInputStatus = z.infer<typeof ProjectInputStatus>;
+
+/** Triage decisions, plus "included_in_plan" for inputs a (re)plan already took into account. */
+export const PROJECT_INPUT_DECISIONS = ["add_tasks", "update_criteria", "replan", "no_change", "needs_decision", "included_in_plan"] as const;
+export const ProjectInputDecision = z.enum(PROJECT_INPUT_DECISIONS);
+export type ProjectInputDecision = z.infer<typeof ProjectInputDecision>;
+
+export const INPUT_TEXT_MAX = 20_000;
+export const INPUT_ATTACHMENT_MAX_BYTES = 256 * 1024;
+export const INPUT_ATTACHMENTS_TOTAL_MAX_BYTES = 1024 * 1024;
+export const INPUT_ATTACHMENTS_MAX_COUNT = 20;
+/** True when the text looks like binary data decoded as text (NUL bytes, replacement or control characters). */
+export function looksBinary(content: string): boolean {
+  if (content.includes("\u0000")) return true;
+  const sample = content.slice(0, 64 * 1024);
+  if (!sample.length) return false;
+  let bad = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const c = sample.charCodeAt(i);
+    if (c === 0xfffd || (c < 32 && c !== 9 && c !== 10 && c !== 13 && c !== 12)) bad++;
+  }
+  return bad / sample.length > 0.02;
+}
+
+export const InputAttachment = z.strictObject({
+  name: z.string().min(1).max(120),
+  content: z.string(),
+});
+export type InputAttachment = z.infer<typeof InputAttachment>;
+
+/** Body of POST /api/projects/:id/inputs. */
+export const AddProjectInputRequest = z
+  .strictObject({
+    text: z.string().trim().min(1).max(INPUT_TEXT_MAX),
+    attachments: z.array(InputAttachment).max(INPUT_ATTACHMENTS_MAX_COUNT).default([]),
+  })
+  .superRefine((v, ctx) => {
+    let total = 0;
+    const seen = new Set<string>();
+    v.attachments.forEach((a, i) => {
+      const problem = inputAttachmentNameProblem(a.name);
+      if (problem) ctx.addIssue({ code: "custom", path: ["attachments", i, "name"], message: `${a.name}: ${problem}` });
+      if (seen.has(a.name.toLowerCase())) ctx.addIssue({ code: "custom", path: ["attachments", i, "name"], message: `${a.name}: duplicate attachment name` });
+      seen.add(a.name.toLowerCase());
+      const size = Buffer.byteLength(a.content, "utf8");
+      total += size;
+      if (size > INPUT_ATTACHMENT_MAX_BYTES) ctx.addIssue({ code: "custom", path: ["attachments", i, "content"], message: `${a.name}: larger than ${INPUT_ATTACHMENT_MAX_BYTES / 1024} KiB` });
+      if (looksBinary(a.content)) ctx.addIssue({ code: "custom", path: ["attachments", i, "content"], message: `${a.name}: binary content is not supported; attach text files only` });
+    });
+    if (total > INPUT_ATTACHMENTS_TOTAL_MAX_BYTES) ctx.addIssue({ code: "custom", path: ["attachments"], message: `attachments total more than ${INPUT_ATTACHMENTS_TOTAL_MAX_BYTES / 1024} KiB` });
+  });
+export type AddProjectInputRequest = z.infer<typeof AddProjectInputRequest>;
+
+/** A stored user input (table project_inputs). */
+export interface ProjectInputRecord {
+  id: string;
+  projectId: string;
+  /** 1-based number within the project ("User input <seq>"). */
+  seq: number;
+  text: string;
+  /** Metadata only; contents are stored as memory docs at `path`. */
+  attachments: Array<{ name: string; size: number; path: string }>;
+  status: ProjectInputStatus;
+  decision: ProjectInputDecision | null;
+  /** Outcome summary (triage summary or why it failed). */
+  summary: string | null;
+  /** Keys of tasks created because of this input (new tasks, or the replan task). */
+  taskKeys: string[];
+  triageTaskId: string | null;
+  /** The question when status is needs_decision. */
+  question: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
 
 // ---------------------------------------------------------------------------
 // Agent definitions (configurable roles)

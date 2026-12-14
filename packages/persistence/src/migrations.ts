@@ -262,4 +262,28 @@ CREATE TABLE lessons (
 );
 `,
   },
+  {
+    id: 2,
+    name: "project_inputs",
+    sql: `
+CREATE TABLE project_inputs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  text TEXT NOT NULL,
+  attachments TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL,
+  decision TEXT,
+  summary TEXT,
+  task_keys TEXT NOT NULL DEFAULT '[]',
+  triage_task_id TEXT,
+  question TEXT,
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (project_id, seq)
+);
+CREATE INDEX idx_inputs_project ON project_inputs(project_id, seq);
+`,
+  },
 ];

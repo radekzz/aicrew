@@ -314,6 +314,27 @@ export interface ProjectBundle {
   artifacts: Artifact[];
   docs: DocEntry[];
   events: StudioEvent[];
+  /** User inputs added after the assignment (older servers omit it). */
+  inputs?: ProjectInput[];
+}
+
+export type ProjectInputStatus = "pending" | "triaging" | "applied" | "needs_decision" | "failed" | "superseded";
+
+export interface ProjectInput {
+  id: string;
+  projectId: string;
+  seq: number;
+  text: string;
+  attachments: Array<{ name: string; size: number; path: string }>;
+  status: ProjectInputStatus;
+  decision: "add_tasks" | "update_criteria" | "replan" | "no_change" | "needs_decision" | "included_in_plan" | null;
+  summary: string | null;
+  taskKeys: string[];
+  triageTaskId: string | null;
+  question: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface Metrics {

@@ -157,6 +157,39 @@ export const RetrospectiveOutput = z.strictObject({
 });
 export type RetrospectiveOutput = z.infer<typeof RetrospectiveOutput>;
 
+/** A change to the project-level acceptance criteria proposed by an input triage. */
+export const ProjectCriterionChange = z.strictObject({
+  action: z.enum(["add", "update", "remove"]),
+  /** Existing criterion id for update/remove; null (or a new id) for add. */
+  id: z.string().nullable(),
+  text: Str,
+  mandatory: z.boolean(),
+  verification: z.enum(["unit-test", "integration-test", "e2e-test", "visual", "inspection", "manual"]),
+});
+export type ProjectCriterionChange = z.infer<typeof ProjectCriterionChange>;
+
+/**
+ * Triage of a user input added to an existing project. The engine applies the decision:
+ * add_tasks (new tasks, nothing cancelled), update_criteria, replan (the existing replan path),
+ * no_change, or needs_decision (asks the user `question`).
+ */
+export const InputTriageOutput = z.strictObject({
+  decision: z.enum(["add_tasks", "update_criteria", "replan", "no_change", "needs_decision"]),
+  summary: Str,
+  /** New tasks (add_tasks); same shape and validation as planner tasks. */
+  tasks: z.array(PlannedTask).nullable(),
+  /** Changes to project acceptance criteria and/or to acceptance criteria of not-yet-completed tasks. */
+  criteria: z
+    .strictObject({
+      project: z.array(ProjectCriterionChange),
+      tasks: z.array(z.strictObject({ taskKey: Str, acceptanceCriteria: StrList })),
+    })
+    .nullable(),
+  /** The question for the user (needs_decision). */
+  question: z.string().nullable(),
+});
+export type InputTriageOutput = z.infer<typeof InputTriageOutput>;
+
 export const OUTPUT_SCHEMAS = {
   analysis: AnalysisOutput,
   architecture: ArchitectureOutput,
@@ -170,6 +203,7 @@ export const OUTPUT_SCHEMAS = {
   docs: ImplementationReport,
   acceptance: AcceptanceOutput,
   retrospective: RetrospectiveOutput,
+  "input-triage": InputTriageOutput,
 } as const;
 export type OutputSchemaKey = keyof typeof OUTPUT_SCHEMAS;
 

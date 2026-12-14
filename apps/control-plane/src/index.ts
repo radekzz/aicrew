@@ -201,6 +201,7 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
       artifacts: store.listArtifacts(id),
       docs: store.listDocs(id),
       events: store.listEvents(id, 300),
+      inputs: store.listInputs(id),
     };
   });
   for (const action of ["start", "pause", "resume", "cancel"] as const) {
@@ -213,6 +214,13 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     const { reason } = z.object({ reason: z.string().min(1).max(4000) }).parse(req.body);
     return orchestrator.replanProject(req.params.id, reason);
   });
+  /** "Add input": new requirements, changes or answers for a running or finished project (text + text-file attachments). */
+  app.post<{ Params: { id: string } }>("/api/projects/:id/inputs", { bodyLimit: 4 * 1024 * 1024 }, async (req, reply) => {
+    const input = orchestrator.addInput(req.params.id, req.body);
+    store.audit({ projectId: input.projectId, actor: "admin", action: "project.input", detail: `input #${input.seq} (${input.text.length} chars, ${input.attachments.length} attachment(s))` });
+    return reply.code(201).send(input);
+  });
+  app.get<{ Params: { id: string } }>("/api/projects/:id/inputs", async (req) => orchestrator.listInputs(req.params.id));
   /** Lets delivery update the main branch of a project waiting for approval (settings.deliveryRequiresApproval). */
   app.post<{ Params: { id: string } }>("/api/projects/:id/approve-delivery", async (req) => {
     const p = orchestrator.approveDelivery(req.params.id);
@@ -254,6 +262,7 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
       findings: store.listFindings(id),
       criteria: store.listCriteria(id),
       artifacts: store.listArtifacts(id),
+      inputs: store.listInputs(id),
       events: store.listEvents(id, 5000),
       audit: store.listAudit(id, 5000),
       docs,

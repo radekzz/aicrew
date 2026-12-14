@@ -57,6 +57,58 @@ export interface PromptInputs {
   previousFailures: Array<{ attempt: number; provider: string | null; failureClass: string | null; error: string | null }>;
   references: Array<{ name: string; content: string }>;
   lessons: string[];
+  /** User inputs added after the assignment ("Add input"), oldest first. */
+  userInputs?: PromptUserInput[];
+}
+
+export interface PromptUserInput {
+  seq: number;
+  createdAt: number;
+  text: string;
+  status: string;
+  decision: string | null;
+  summary: string | null;
+  question: string | null;
+  attachments: Array<{ name: string; content: string }>;
+}
+
+/** Character budget of the user-inputs section; the newest inputs are kept first. */
+export const USER_INPUTS_BUDGET = 16_000;
+
+/**
+ * The user inputs for an agent prompt, newest first, within `budget` characters. Older inputs that do
+ * not fit are listed by number only (their full text stays in project memory: requirements.md, inputs.md).
+ */
+export function userInputsText(inputs: PromptUserInput[], budget = USER_INPUTS_BUDGET, attachmentChars = 4000): string {
+  const out: string[] = [];
+  let used = 0;
+  const omitted: number[] = [];
+  for (const i of [...inputs].sort((a, b) => b.seq - a.seq)) {
+    const state = `${i.status}${i.decision ? `, ${i.decision}` : ""}${i.summary ? `: ${truncateMiddle(i.summary, 300)}` : ""}${i.question ? ` (question asked: ${truncateMiddle(i.question, 300)})` : ""}`;
+    // Content is truncated BEFORE it is wrapped, so a cut never goes through the untrusted-data tags.
+    const build = (textMax: number, attMax: number) => {
+      const atts = i.attachments
+        .map((a) => (attMax > 0 ? `Attachment ${a.name}:\n${untrusted(`input-${i.seq}:${a.name}`, truncateMiddle(a.content, attMax))}` : `Attachment ${a.name} (omitted for length; in project memory)`))
+        .join("\n\n");
+      return `### User input ${i.seq} (${new Date(i.createdAt).toISOString()}) [${state}]\n${untrusted(`user input ${i.seq}`, truncateMiddle(i.text, textMax))}${atts ? `\n\n${atts}` : ""}`;
+    };
+    const left = budget - used;
+    if (left < 600) {
+      omitted.push(i.seq);
+      continue;
+    }
+    let block = build(i.text.length, attachmentChars);
+    if (block.length > left) block = build(i.text.length, 0);
+    if (block.length > left) block = build(Math.max(200, i.text.length - (block.length - left)), 0);
+    if (block.length > left) {
+      omitted.push(i.seq);
+      continue;
+    }
+    out.push(block);
+    used += block.length + 2;
+  }
+  if (omitted.length) out.push(`(Older inputs ${omitted.sort((a, b) => a - b).map((n) => `#${n}`).join(", ")} are omitted here for length; they are in requirements.md and inputs.md of the project memory.)`);
+  return out.join("\n\n");
 }
 
 /**
@@ -114,6 +166,12 @@ function taskLimitText(project: Project, isReplan: boolean, tasks: Task[], repla
     .join("\n");
 }
 
+function triageLimitText(project: Project, tasks: Task[]): string {
+  const max = project.settings.autonomy.maxTasks;
+  const open = tasks.filter((t) => (t.type === "implement" || t.type === "docs") && t.status !== "COMPLETED" && t.status !== "CANCELLED").length;
+  return `HARD LIMIT: unfinished planned tasks plus the tasks you add may not exceed ${max} (currently ${open} unfinished, so at most ${Math.max(0, max - open)} new task(s)). Adding more fails the triage; the user then has to raise maxTasks.`;
+}
+
 /** Builds the task prompt with context budgeting; only relevant memory is included. */
 export function taskPrompt(inp: PromptInputs): string {
   const { project, task, docs } = inp;
@@ -129,6 +187,29 @@ export function taskPrompt(inp: PromptInputs): string {
   const assignment = untrusted("user assignment", project.assignment);
   const needsFullRequirements = ["analysis", "architecture", "planning", "acceptance"].includes(task.type);
   sections.push({ title: "Original assignment", priority: 0, content: assignment, minChars: needsFullRequirements ? 20_000 : 3000 });
+
+  const userInputs = inp.userInputs ?? [];
+  if (userInputs.length) {
+    // Budgeted here (newest first) and never truncated further by packContext.
+    const content = userInputsText(userInputs);
+    sections.push({
+      title: "User inputs added after the assignment (newest first; where they conflict, newer inputs take precedence over older ones and over the original assignment)",
+      priority: 0,
+      content,
+      minChars: content.length,
+    });
+  }
+  if (task.type === "input-triage") {
+    const mine = userInputs.find((u) => u.seq === Number(input.inputSeq));
+    if (mine) {
+      sections.push({
+        title: "User input to triage",
+        priority: 0,
+        content: `User input #${mine.seq}:\n${untrusted(`user input ${mine.seq}`, mine.text)}${mine.attachments.map((a) => `\n\nAttachment ${a.name}:\n${untrusted(`input-${mine.seq}:${a.name}`, truncateMiddle(a.content, 20_000))}`).join("")}`,
+        minChars: 8000,
+      });
+    }
+  }
 
   if (inp.references.length && ["analysis", "architecture", "planning"].includes(task.type)) {
     sections.push({
@@ -152,13 +233,19 @@ export function taskPrompt(inp: PromptInputs): string {
   const ac = task.acceptanceCriteria.length ? `\n\nAcceptance criteria for this task:\n${task.acceptanceCriteria.map((c) => `- ${c}`).join("\n")}` : "";
   sections.push({ title: `Your task (${task.type}, key ${task.key})`, priority: 0, content: `${task.title}\n\n${task.description}${ac}` });
 
-  if (task.type === "planning" || task.type === "acceptance" || input.replan) {
+  if (task.type === "planning" || task.type === "acceptance" || task.type === "input-triage" || input.replan) {
+    const triage = task.type === "input-triage";
     sections.push({
       title: "Current task graph",
-      priority: 2,
+      priority: triage ? 1 : 2,
       content: inp.tasks
         .filter((t) => ["implement", "repair", "docs", "conflict"].includes(t.type))
-        .map((t) => `- ${t.key} [${t.status}] (${t.role}) ${t.title}${t.dependencies.length ? ` deps: ${t.dependencies.join(",")}` : ""}${t.blockedReason ? ` — blocked: ${truncateMiddle(t.blockedReason, 300)}` : ""}`)
+        .map(
+          (t) =>
+            `- ${t.key} [${t.status}] (${t.role}) ${t.title}${t.dependencies.length ? ` deps: ${t.dependencies.join(",")}` : ""}${t.blockedReason ? ` — blocked: ${truncateMiddle(t.blockedReason, 300)}` : ""}${
+              triage && t.acceptanceCriteria.length && !["COMPLETED", "CANCELLED"].includes(t.status) ? `\n  criteria: ${truncateMiddle(t.acceptanceCriteria.join(" | "), 600)}` : ""
+            }`,
+        )
         .join("\n") || "(no implementation tasks yet)",
     });
   }
@@ -188,7 +275,7 @@ export function taskPrompt(inp: PromptInputs): string {
   sections.push({ title: "Runtime context", priority: 0, content: RUNTIME_CONTEXT_MARKER, minChars: RUNTIME_CONTEXT_MARKER.length });
   const replan = task.type === "planning" && isEffectiveReplan(task, inp.tasks);
   const initialNote = task.type === "planning" && input.replan && !replan ? "\n\nNo plan has been applied to this project yet: produce the complete initial plan (not a revision)." : "";
-  const limit = task.type === "planning" ? `${initialNote}\n\n${taskLimitText(project, replan, inp.tasks, task)}` : "";
+  const limit = task.type === "planning" ? `${initialNote}\n\n${taskLimitText(project, replan, inp.tasks, task)}` : task.type === "input-triage" ? `\n\n${triageLimitText(project, inp.tasks)}` : "";
   const code = ["implement", "docs", "repair", "conflict"].includes(task.type);
   const reportRule = code
     ? "\n\nReport fields: `incomplete` lists only work you did NOT finish (it fails the attempt). Checks you could not run yourself go into `verificationPending` instead; the studio runs the project's checks independently after your turn. `needsUserDecision` lists, one question each, findings or requirements you cannot resolve without a decision by the user (e.g. two requirements contradict, or a finding asks for something the assignment forbids); leave it empty otherwise. A non-empty list stops the task and asks the user, so never use it for work you could do yourself."
@@ -202,7 +289,7 @@ export function taskPrompt(inp: PromptInputs): string {
 export const STUDIO_GIT_RULE =
   "The studio's own commits on studio/* branches are infrastructure. User instructions about commits, pushes or git history refer to the user's own branches (main) and remotes, which the studio changes only at delivery. Never write acceptance criteria about studio branch history and never report studio commits as findings.";
 
-const GIT_RULE_TYPES: string[] = ["analysis", "architecture", "planning", "implement", "docs", "repair", "conflict", "review", "security-review", "visual-review", "acceptance"];
+const GIT_RULE_TYPES: string[] = ["analysis", "architecture", "planning", "input-triage", "implement", "docs", "repair", "conflict", "review", "security-review", "visual-review", "acceptance"];
 
 /** Capabilities are matched exactly against what workers report; prose makes tasks unschedulable. */
 const CAPABILITY_RULE = `requiredCapabilities must contain ONLY tokens from this worker capability vocabulary: ${WORKER_CAPABILITIES.join(", ")}. Use the bare token (e.g. "unity", not "Unity 6000.3 editor at /Applications/..."); put versions, paths and licences in the text instead. Network access, a shell, documentation or image review are NOT capabilities; leave requiredCapabilities empty when no special tool is needed.`;
@@ -245,6 +332,17 @@ function deliverable(task: Task): string {
       return "Inspect the screenshots listed in the runtime context (open the image files) together with the browser console report. Report concrete visual or functional defects visible in them. Blocking findings: blank/broken pages, error overlays, unusable layouts, unreadable text, overlapping or cut-off content, console errors that break functionality.";
     case "acceptance":
       return "For EVERY acceptance criterion decide verified / failed / unverified based only on evidence (gate results, tests that exist in the repo, screenshots, code inspection). Overall 'accepted' only if every mandatory criterion is verified. For failed or unverified mandatory criteria, propose concrete repair tasks.";
+    case "input-triage":
+      return [
+        "The user added a new input to this project while (or after) the crew worked on it. Decide how the crew reacts, WITHOUT discarding valid work. Choose exactly one `decision`:",
+        "- `add_tasks`: new work is needed on top of the current plan. Put the new tasks in `tasks` (same shape and rules as planner tasks: unique new short kebab-case keys, never the key of an existing task; `dependsOn` only new keys or existing tasks that are not cancelled; concrete acceptance criteria). Existing tasks keep running. You may also fill `criteria`.",
+        "- `update_criteria`: only acceptance criteria change. In `criteria.project` add/update/remove project criteria (update/remove need the existing id, e.g. AC3; for add use id null); in `criteria.tasks` give the complete new criteria list of tasks that are NOT completed (completed or running tasks are never changed).",
+        "- `replan`: the input changes direction so much that the unfinished work must be planned again (this cancels ALL unfinished tasks; use it only when add_tasks/update_criteria cannot express the change).",
+        "- `no_change`: the input is already satisfied by the plan or needs nothing (explain why in `summary`).",
+        "- `needs_decision`: the input cannot be applied without a decision only the user can make (e.g. it contradicts an earlier requirement and both readings are plausible). Put ONE clear question in `question`; the user answers by adding another input. Never use it for decisions you can make yourself.",
+        "`summary` explains your decision for the user in one to three sentences. Set unused fields to null. Earlier inputs and their outcomes are listed under the user inputs; an input answering an earlier question takes that question into account.",
+        CAPABILITY_RULE,
+      ].join("\n");
     case "retrospective":
       return "Write a short retrospective of this project from the execution history provided: what worked, repeated failures, useful skills, inefficient workflow steps, provider observations, common review findings, and recommendations for decomposing future projects.";
     default:

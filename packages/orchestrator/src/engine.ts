@@ -1,5 +1,6 @@
 import {
   AcceptanceOutput,
+  AddProjectInputRequest,
   AnalysisOutput,
   ArchitectureOutput,
   backoffMs,
@@ -9,6 +10,7 @@ import {
   isInsidePathReal,
   pathsOverlap,
   ImplementationReport,
+  InputTriageOutput,
   newId,
   newToken,
   NewProjectInput,
@@ -33,6 +35,8 @@ import {
   type LeasedTask,
   type OutputSchemaKey,
   type Phase,
+  type PlannedTask,
+  type ProjectInputRecord,
   type TaskStatus,
   type TaskType,
   type WorkerRegistration,
@@ -57,12 +61,17 @@ const PROVIDER_FAILURES = new Set(["rate_limited", "provider_failure", "infrastr
 const NOT_REPLACED: TaskType[] = ["bootstrap", "analysis", "architecture", "planning", "preview"];
 /** While planning runs, only these statuses count as "live" and hold back other work of the project. */
 const PLANNING_LIVE: TaskStatus[] = ["PENDING", "READY", "QUEUED", "RUNNING", "RETRYING"];
+/** Task type of the triage of a user input ("Add input"). */
+const TRIAGE: TaskType = "input-triage";
+/** Verification and delivery work superseded when a finished (or verifying) project gets new work. */
+const VERIFY: TaskType[] = ["quality", "security-review", "visual-review", "acceptance", "deliver", "retrospective"];
 const KNOWN_ADAPTERS = ["generic", "nodejs", "react", "react-native", "python", "dotnet", "unity", "unreal", "blender"];
 
 const DEFAULT_ROLE: Partial<Record<TaskType, string>> = {
   analysis: "business-analyst",
   architecture: "software-architect",
   planning: "project-planner",
+  "input-triage": "project-planner",
   review: "code-reviewer",
   "security-review": "security-engineer",
   "visual-review": "visual-qa",
@@ -291,7 +300,6 @@ export class Orchestrator {
       // done, advance() starts a fresh quality cycle (and acceptance after it).
       const phase = ["QUALITY", "ACCEPTANCE", "DELIVERY"].includes(p.phase) ? "REPAIR" : p.phase;
       this.store.updateProject(id, { status: "running", blocker: null, phase, counters });
-      const VERIFY: TaskType[] = ["quality", "security-review", "visual-review", "acceptance", "deliver", "retrospective"];
       for (const t of this.store.listTasks(id)) {
         if (t.status !== "BLOCKED") continue;
         if (phase === "REPAIR" && VERIFY.includes(t.type)) {
@@ -324,6 +332,10 @@ export class Orchestrator {
     const p = this.mustProject(id);
     if (p.phase !== "DELIVERY" || !p.counters.awaitingDeliveryApproval || p.counters.deliveryApprovedAt) {
       throw Object.assign(new Error("This project is not waiting for delivery approval"), { statusCode: 409 });
+    }
+    const open = this.openQuestions(id);
+    if (open.length) {
+      throw Object.assign(new Error(`${open.map((i) => `User input #${i.seq} needs your decision: ${i.question ?? "(question)"}`).join(" | ")}. Answer it with Add input before approving delivery.`), { statusCode: 409 });
     }
     const held = this.store.listTasks(id).filter((t) => t.type === "deliver" && t.status === "COMPLETED").pop();
     this.store.updateProject(id, { counters: { ...p.counters, awaitingDeliveryApproval: 0, deliveryApprovedAt: Date.now() } });
@@ -374,6 +386,7 @@ export class Orchestrator {
     for (const old of this.store.listTasks(id)) {
       if (old.type === "planning" && old.status !== "COMPLETED" && old.status !== "CANCELLED") this.supersedePlanning(old, `replan-${n}`);
     }
+    this.supersedeLiveTriage(id, `replan-${n}`);
     // Running work that this replan will replace is stopped now, freeing worker slots for the planner.
     // If the replan then ends blocked or cancelled, the project blocks with a reason (see advance()).
     const tasks = this.store.listTasks(id);
@@ -456,6 +469,14 @@ export class Orchestrator {
       // Its result would be ignored anyway (one plan per project): do not spend an agent session on it.
       throw Object.assign(new Error(`${t.key} was superseded by ${String(t.input.supersededBy)} and cannot be retried; use Replan instead`), { statusCode: 409 });
     }
+    // A retried plan supersedes a triage in progress (one plan at a time; the plan takes its input into account).
+    if (t.type === "planning") this.supersedeLiveTriage(t.projectId, t.key);
+    if (t.type === TRIAGE) {
+      const inp = this.store.getInput(String(t.input.inputId ?? ""));
+      if (!inp || inp.status === "superseded" || inp.status === "applied") {
+        throw Object.assign(new Error(`${t.key} belongs to an input that was ${inp ? inp.status : "removed"}; add a new input instead`), { statusCode: 409 });
+      }
+    }
     const p = this.mustProject(t.projectId);
     if (p.status === "blocked" || p.status === "cancelled") this.store.updateProject(p.id, { status: "running", blocker: null });
     const updated = this.store.updateTask(taskId, {
@@ -478,6 +499,10 @@ export class Orchestrator {
     if (t.leaseExecutionId) this.cancelRequests.set(t.leaseExecutionId, "task cancelled");
     const u = this.store.updateTask(taskId, { status: "CANCELLED", leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null });
     this.store.addEvent({ projectId: t.projectId, taskId, type: "task.cancelled", level: "warn", message: `Task ${t.key} cancelled` });
+    if (t.type === TRIAGE) {
+      const inp = this.store.getInput(String(t.input.inputId ?? ""));
+      if (inp && inp.status !== "superseded" && inp.status !== "applied") this.setInput(inp.id, { status: "failed", error: "triage cancelled by the user" });
+    }
     this.advance(t.projectId);
     return u;
   }
@@ -487,6 +512,362 @@ export class Orchestrator {
     const settings = ProjectSettings.parse({ ...p.settings, ...patch, autonomy: { ...p.settings.autonomy, ...((patch.autonomy as object) ?? {}) } });
     this.store.addEvent({ projectId: id, type: "project.settings", message: "Project settings changed", data: patch });
     return this.store.updateProject(id, { settings });
+  }
+
+  // =========================================================================
+  // User inputs ("Add input")
+  // =========================================================================
+
+  /**
+   * Stores a user input for a project and lets the crew react without cancelling work: the input is
+   * written to project memory at once (every later agent sees it), then triaged by an agent
+   * (one triage at a time, never while planning runs). A finished project (or one waiting for
+   * delivery approval) is reopened; a blocked one is resumed; a paused one triages after Resume.
+   */
+  addInput(projectId: string, raw: unknown): ProjectInputRecord {
+    const req = AddProjectInputRequest.parse(raw);
+    const p = this.mustProject(projectId);
+    if (p.status === "cancelled") throw Object.assign(new Error("A cancelled project does not accept new inputs"), { statusCode: 400 });
+    const rec = this.store.tx(() => {
+      const created = this.store.createInput({ projectId, text: req.text });
+      const attachments = req.attachments.map((a) => {
+        const path = `inputs/input-${created.seq}/${a.name}`;
+        this.memory.put(projectId, path, a.content);
+        return { name: a.name, size: Buffer.byteLength(a.content, "utf8"), path };
+      });
+      // A newer input answers (supersedes) an input whose triage waits for the user's decision.
+      for (const old of this.store.listInputs(projectId)) {
+        if (old.id === created.id || old.status !== "needs_decision") continue;
+        this.store.updateInput(old.id, { status: "superseded", summary: `${old.summary ? `${old.summary} ` : ""}Superseded by user input #${created.seq}.` });
+        const t = old.triageTaskId ? this.store.getTask(old.triageTaskId) : undefined;
+        if (t && t.status !== "COMPLETED" && t.status !== "CANCELLED") {
+          this.cancelWithExecution(t, `superseded by user input #${created.seq}`, { decisionNeeded: null });
+        }
+      }
+      return this.store.updateInput(created.id, { attachments });
+    });
+    this.writeInputMemory(projectId);
+    this.store.addEvent({
+      projectId,
+      type: "project.input.received",
+      level: "decision",
+      message: `User input #${rec.seq} received${rec.attachments.length ? ` with ${rec.attachments.length} attachment(s)` : ""}: ${truncateMiddle(rec.text.replace(/\s+/g, " "), 300)}`,
+      data: { inputId: rec.id },
+    });
+    const awaiting = p.phase === "DELIVERY" && Boolean(p.counters.awaitingDeliveryApproval) && !p.counters.deliveryApprovedAt;
+    if (p.status === "completed" || (p.status === "running" && awaiting)) {
+      this.reopenProject(projectId, `user input #${rec.seq}`);
+    } else if (p.status === "blocked") {
+      // The input is the user's answer (e.g. to "Needs your decision"): continue like Resume.
+      this.resumeProject(projectId);
+    }
+    this.advance(projectId);
+    return this.store.getInput(rec.id)!;
+  }
+
+  listInputs(projectId: string): ProjectInputRecord[] {
+    this.mustProject(projectId);
+    return this.store.listInputs(projectId);
+  }
+
+  /**
+   * Reopens a finished project, or one in verification/delivery, for new work: back to IMPLEMENTATION,
+   * open verification and delivery tasks are cancelled and the cycle budgets restart (like Resume),
+   * so quality and acceptance run again and the next delivery needs a new approval.
+   */
+  private reopenProject(projectId: string, reason: string): void {
+    const p = this.mustProject(projectId);
+    // Only work that has not started is cancelled: a running delivery may already have updated main
+    // on the worker, so it (like any running verification) finishes and its completion is recorded.
+    // Running ones are marked: they are never retried or leased again (see staleVerifyReason).
+    for (const t of this.store.listTasks(projectId)) {
+      if (!VERIFY.includes(t.type) || TERMINAL.includes(t.status)) continue;
+      if (!t.leaseExecutionId && t.status !== "QUEUED" && t.status !== "RUNNING") this.cancelWithExecution(t, `superseded: project reopened for ${reason}`);
+      else this.store.updateTask(t.id, { input: { ...t.input, supersededByReopen: reason } });
+    }
+    const counters = {
+      ...p.counters,
+      qualityBase: p.counters.qualityCycles ?? 0,
+      acceptanceBase: p.counters.acceptanceCycles ?? 0,
+      fingerprints: {},
+      awaitingDeliveryApproval: 0,
+      deliveryApprovedAt: 0,
+    };
+    this.store.updateProject(projectId, { status: "running", phase: "IMPLEMENTATION", blocker: null, completedAt: null, counters });
+    this.store.addEvent({ projectId, type: "project.reopened", level: "decision", message: `Project reopened for ${reason}: new work runs, then quality and acceptance run again (a new delivery approval is needed)` });
+  }
+
+  /** Updates an input and rewrites its memory documents (requirements.md section and inputs.md log). */
+  private setInput(id: string, patch: Partial<ProjectInputRecord>): ProjectInputRecord {
+    const i = this.store.updateInput(id, patch);
+    this.writeInputMemory(i.projectId);
+    return i;
+  }
+
+  /**
+   * Mirrors all inputs into project memory: an "## User input <n> (<date>)" section per input appended
+   * to requirements.md (after a marker, so a rewrite by the analysis keeps them) and the inputs.md log.
+   */
+  private writeInputMemory(projectId: string): void {
+    const inputs = this.store.listInputs(projectId);
+    if (!inputs.length) return;
+    const attachmentsText = (i: ProjectInputRecord) =>
+      i.attachments.length ? `\n\nAttachments (stored in project memory):\n${i.attachments.map((a) => `- \`${a.path}\` (${a.size} bytes)`).join("\n")}` : "";
+    const sections = inputs.map((i) => `## User input ${i.seq} (${new Date(i.createdAt).toISOString()})\n\n${i.text}${attachmentsText(i)}\n`);
+    const req = (this.memory.get(projectId, "requirements.md") ?? "").split(INPUTS_MARKER)[0].trimEnd();
+    this.memory.put(
+      projectId,
+      "requirements.md",
+      `${req}\n\n${INPUTS_MARKER}\n\n# User inputs added after the assignment\n\nNewer inputs take precedence over older text and the original assignment where they conflict.\n\n${sections.join("\n")}`,
+    );
+    const log = inputs.map((i) =>
+      [
+        `## User input ${i.seq} (${new Date(i.createdAt).toISOString()})`,
+        "",
+        `- Status: ${i.status}${i.decision ? `, decision: ${i.decision}` : ""}`,
+        i.summary ? `- Outcome: ${i.summary}` : "",
+        i.taskKeys.length ? `- Tasks: ${i.taskKeys.join(", ")}` : "",
+        i.question ? `- Question for the user: ${i.question}` : "",
+        i.error ? `- Error: ${i.error}` : "",
+        "",
+        i.text,
+        attachmentsText(i),
+        "",
+      ]
+        .filter((l, n, a) => l !== "" || (n > 0 && a[n - 1] !== ""))
+        .join("\n"),
+    );
+    this.memory.put(projectId, "inputs.md", `# User inputs log\n\n${log.join("\n")}`);
+  }
+
+  /**
+   * Starts the triage of the oldest pending input: one triage at a time per project, never while a
+   * plan is being made, and only after a first plan was applied (before that, planning reads the inputs).
+   */
+  private scheduleTriage(p: Project): void {
+    const tasks = this.store.listTasks(p.id);
+    if (tasks.some((t) => t.type === TRIAGE && !TERMINAL.includes(t.status))) return;
+    if (tasks.some((t) => t.type === "planning" && PLANNING_LIVE.includes(t.status))) return;
+    if (!tasks.some((t) => t.type === "planning" && t.status === "COMPLETED")) return;
+    const next = this.store.listInputs(p.id).find((i) => i.status === "pending");
+    if (!next) return;
+    const n = tasks.filter((t) => t.type === TRIAGE && t.input.inputId === next.id).length + 1;
+    const t = this.addTask(p, {
+      key: n === 1 ? `input-${next.seq}-triage` : `input-${next.seq}-triage-${n}`,
+      type: TRIAGE,
+      status: "READY",
+      title: `Triage user input #${next.seq}`,
+      description: `Decide how the crew reacts to user input #${next.seq} (shown under "User input to triage"), without cancelling work that is still valid.`,
+      priority: 96,
+      complexity: "complex",
+      input: { inputId: next.id, inputSeq: next.seq },
+    });
+    this.setInput(next.id, { triageTaskId: t.id, status: "pending", error: null });
+    this.store.addEvent({ projectId: p.id, taskId: t.id, type: "project.input.triage", message: `Triage of user input #${next.seq} scheduled (${t.key})` });
+  }
+
+  /** Applies a triage result. Invalid results throw (the agent retries with the error as feedback). */
+  private applyTriage(p: Project, task: Task, out: InputTriageOutput, c: ExecutionCompletion): void {
+    const input = this.store.getInput(String(task.input.inputId ?? ""));
+    if (!input || input.status === "superseded") {
+      this.completeTask(task, c, { skipped: input ? "input superseded" : "input not found", summary: out.summary });
+      return;
+    }
+    const label = `User input #${input.seq}`;
+    const triaged = () =>
+      this.store.addEvent({ projectId: p.id, taskId: task.id, type: "project.input.triaged", level: "decision", message: `${label} triaged: ${out.decision} - ${truncateMiddle(out.summary, 300)}`, data: { inputId: input.id, decision: out.decision } });
+    switch (out.decision) {
+      case "needs_decision": {
+        const q = out.question?.trim();
+        if (!q) throw new Error("decision needs_decision requires a non-empty `question` for the user");
+        triaged();
+        this.store.updateTask(task.id, { result: { decision: out.decision, summary: out.summary, question: q } });
+        this.blockTask(task, `Needs your decision: ${q}`);
+        const blocked = this.mustTask(task.id);
+        this.store.updateTask(blocked.id, { input: { ...blocked.input, decisionNeeded: q } });
+        this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.decision_needed", level: "decision", message: `${label} needs your decision: ${truncateMiddle(q, 400)} (answer by adding another input)` });
+        this.setInput(input.id, { status: "needs_decision", decision: "needs_decision", summary: out.summary, question: q, error: null });
+        return;
+      }
+      case "replan": {
+        triaged();
+        this.completeTask(task, c, { decision: out.decision, summary: out.summary });
+        const replan = this.replanProject(p.id, truncateMiddle(`${label}: ${input.text}`, 4000));
+        this.setInput(input.id, { status: "applied", decision: "replan", summary: out.summary, taskKeys: [replan.key], question: null, error: null });
+        this.store.addEvent({ projectId: p.id, taskId: task.id, type: "project.input.applied", level: "decision", message: `${label} applied: replanning (${replan.key})`, data: { inputId: input.id } });
+        return;
+      }
+      case "no_change": {
+        triaged();
+        this.completeTask(task, c, { decision: out.decision, summary: out.summary });
+        this.setInput(input.id, { status: "applied", decision: "no_change", summary: out.summary, question: null, error: null });
+        this.store.addEvent({ projectId: p.id, taskId: task.id, type: "project.input.applied", message: `${label}: no change needed`, data: { inputId: input.id } });
+        return;
+      }
+      case "add_tasks":
+      case "update_criteria": {
+        const newTasks = out.decision === "add_tasks" ? (out.tasks ?? []) : [];
+        if (out.decision === "add_tasks" && newTasks.length === 0) throw new Error("decision add_tasks requires at least one task in `tasks`");
+        const changes = out.criteria ?? { project: [], tasks: [] };
+        if (out.decision === "update_criteria" && changes.project.length + changes.tasks.length === 0) throw new Error("decision update_criteria requires at least one change in `criteria`");
+        const existing = this.store.listTasks(p.id);
+        // Invalid keys/dependencies throw: the agent retries with the error as feedback.
+        const v = newTasks.length ? validateAddedTasks(existing, newTasks) : null;
+        if (newTasks.length) {
+          const open = existing.filter((t) => (t.type === "implement" || t.type === "docs") && t.status !== "COMPLETED" && t.status !== "CANCELLED").length;
+          const max = p.settings.autonomy.maxTasks;
+          if (open + newTasks.length > max) {
+            const msg = `Adding ${newTasks.length} task(s) would exceed the project's task limit (maxTasks ${max}; ${open} unfinished task(s) already planned). Raise "Max tasks" in the project settings, then add the input again.`;
+            this.store.updateTask(task.id, { result: { decision: out.decision, summary: out.summary } });
+            this.blockTask(task, msg);
+            this.store.addEvent({ projectId: p.id, taskId: task.id, type: "project.input.failed", level: "error", message: `${label} not applied: ${msg}`, data: { inputId: input.id } });
+            return;
+          }
+        }
+        triaged();
+        let created: Task[] = [];
+        let notes: string[] = [];
+        this.store.tx(() => {
+          const reopen = ["QUALITY", "ACCEPTANCE", "DELIVERY", "DONE"].includes(p.phase) || p.status === "completed";
+          if (reopen) this.reopenProject(p.id, label);
+          if (v) {
+            if (v.droppedDeps.length) {
+              this.store.addEvent({ projectId: p.id, taskId: task.id, type: "plan.dependency", level: "warn", message: `Ignored dependencies on unknown task keys: ${truncateMiddle(v.droppedDeps.join(", "), 400)}` });
+            }
+            this.normalizeCaps(p.id, task, newTasks.flatMap((t) => t.requiredCapabilities));
+            const projectCaps = this.projectCaps(p.id);
+            created = newTasks.map((t) => this.addPlannedTask(p, t, v.keyMap.get(t.key)!, v.deps.get(v.keyMap.get(t.key)!) ?? [], projectCaps));
+          }
+          notes = this.applyCriteriaChanges(p, task, changes);
+          this.completeTask(task, c, { decision: out.decision, summary: out.summary, tasks: created.map((t) => t.key), notes });
+          this.setInput(input.id, {
+            status: "applied",
+            decision: out.decision,
+            summary: [out.summary, ...notes].join(" "),
+            taskKeys: created.map((t) => t.key),
+            question: null,
+            error: null,
+          });
+        });
+        this.store.addEvent({
+          projectId: p.id,
+          taskId: task.id,
+          type: "project.input.applied",
+          level: "decision",
+          message: `${label} applied: ${created.length ? `${created.length} task(s) added (${truncateMiddle(created.map((t) => t.key).join(", "), 300)})` : "no new tasks"}${notes.length ? `; ${truncateMiddle(notes.join(" "), 300)}` : ""}`,
+          data: { inputId: input.id, tasks: created.map((t) => t.key) },
+        });
+        return;
+      }
+    }
+  }
+
+  /** Applies acceptance-criteria changes of a triage; completed (or running) tasks are never changed. Returns notes. */
+  private applyCriteriaChanges(p: Project, task: Task, changes: NonNullable<InputTriageOutput["criteria"]>): string[] {
+    const notes: string[] = [];
+    if (changes.project.length) {
+      const ids = new Set(this.store.listCriteria(p.id).map((x) => x.id));
+      let n = 1;
+      const freshId = () => {
+        while (ids.has(`IAC${n}`)) n++;
+        ids.add(`IAC${n}`);
+        return `IAC${n}`;
+      };
+      let applied = 0;
+      const userOwned: string[] = [];
+      for (const ch of changes.project) {
+        let id = ch.id?.trim() || null;
+        // UAC* criteria come from the project settings: only the user changes them (Settings), never a triage.
+        if (id && /^UAC\d*$/i.test(id)) {
+          if (ch.action !== "add") {
+            userOwned.push(id);
+            continue;
+          }
+          id = null; // a new criterion never takes a user criterion's id
+        }
+        if (ch.action === "remove") {
+          if (id && this.store.deleteCriterion(p.id, id)) applied++;
+          else notes.push(`Criterion ${id ?? "(no id)"} to remove does not exist.`);
+          continue;
+        }
+        if (ch.action === "update" && (!id || !ids.has(id))) {
+          notes.push(`Criterion ${id ?? "(no id)"} to update does not exist; added as a new criterion.`);
+        }
+        const target = ch.action === "update" && id && ids.has(id) ? id : id && !ids.has(id) ? (ids.add(id), id) : freshId();
+        this.store.upsertCriterion(p.id, { id: target, text: ch.text, requirementIds: [], verification: ch.verification, mandatory: ch.mandatory });
+        applied++;
+      }
+      if (applied) {
+        this.memory.put(p.id, "acceptance-criteria.md", renderAcceptance(this.store.listCriteria(p.id)));
+        notes.push(`${applied} project acceptance criterion change(s) applied.`);
+      }
+      if (userOwned.length) notes.push(`User criteria ${[...new Set(userOwned)].join(", ")} were not changed (they come from the project settings and only you can change them there).`);
+    }
+    const skipped: string[] = [];
+    let changedTasks = 0;
+    for (const ch of changes.tasks) {
+      const t = this.store.getTaskByKey(p.id, ch.taskKey) ?? this.store.getTaskByKey(p.id, slugify(ch.taskKey, 30));
+      if (!t || t.status === "COMPLETED" || t.status === "CANCELLED" || t.status === "RUNNING" || t.status === "QUEUED" || t.leaseExecutionId || t.id === task.id) {
+        skipped.push(`${ch.taskKey}${t ? ` (${t.status})` : " (unknown)"}`);
+        continue;
+      }
+      this.updateTaskCriteria(t.id, ch.acceptanceCriteria.map((x) => x.trim()).filter(Boolean).slice(0, 50));
+      changedTasks++;
+    }
+    if (changedTasks) notes.push(`Acceptance criteria of ${changedTasks} task(s) updated.`);
+    if (skipped.length) {
+      notes.push(`Task criteria not changed (completed, running or unknown tasks are never changed): ${skipped.join(", ")}.`);
+      this.store.addEvent({ projectId: p.id, taskId: task.id, type: "project.input.criteria", level: "warn", message: `Task criteria changes skipped: ${truncateMiddle(skipped.join(", "), 400)}` });
+    }
+    return notes;
+  }
+
+  /**
+   * Why a verification/delivery task must never run (again): it was running when the project was
+   * reopened, or it belongs to an older quality/acceptance cycle than the current one. Null = current.
+   */
+  private staleVerifyReason(t: Task, p?: Project): string | null {
+    if (!VERIFY.includes(t.type)) return null;
+    if (t.input.supersededByReopen) return `the project was reopened for ${String(t.input.supersededByReopen)}`;
+    if (!t.cycle) return null;
+    const c = (p ?? this.mustProject(t.projectId)).counters;
+    // deliver and retrospective take their round from the acceptance cycle, so they compare against acceptanceCycles.
+    const current = ["quality", "security-review", "visual-review"].includes(t.type) ? (c.qualityCycles ?? 0) : (c.acceptanceCycles ?? 0);
+    return t.cycle < current ? `cycle ${t.cycle} is older than the current cycle ${current}` : null;
+  }
+
+  /** Cancels a stale verification/delivery task instead of retrying or leasing it. */
+  private cancelStaleVerify(t: Task, reason: string, when: string): void {
+    this.store.updateTask(t.id, { status: "CANCELLED", blockedReason: `stale (${reason}); ${when}`, leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+    this.store.addEvent({ projectId: t.projectId, taskId: t.id, type: "task.cancelled", level: "warn", message: `${t.key} cancelled instead of ${when}: ${reason}; the current cycle runs its own verification and delivery` });
+  }
+
+  /** Inputs whose triage asked the user a question that is not answered yet. */
+  private openQuestions(projectId: string): ProjectInputRecord[] {
+    return this.store.listInputs(projectId).filter((i) => i.status === "needs_decision");
+  }
+
+  /** Cancels a live triage when a plan takes over; its input goes back to pending (the plan or a later triage handles it). */
+  private supersedeLiveTriage(projectId: string, byKey: string): void {
+    for (const tr of this.store.listTasks(projectId)) {
+      if (tr.type !== TRIAGE || TERMINAL.includes(tr.status)) continue;
+      this.cancelWithExecution(tr, `superseded by ${byKey}`);
+      const inp = this.store.getInput(String(tr.input.inputId ?? ""));
+      if (inp && (inp.status === "pending" || inp.status === "triaging")) this.setInput(inp.id, { status: "pending" });
+    }
+  }
+
+  /** Pending inputs a (re)plan saw in its prompt (numbers up to `seenSeq`, recorded at lease time) are taken into account by that plan. */
+  private markInputsPlanned(projectId: string, planningKey: string, seenSeq: number): void {
+    for (const i of this.store.listInputs(projectId)) {
+      if ((i.status !== "pending" && i.status !== "needs_decision") || i.seq > seenSeq) continue;
+      // An open question the planner saw is settled by the plan (its blocked triage was replaced with the other work).
+      const note = i.status === "needs_decision" ? ` The open question ("${truncateMiddle(i.question ?? "", 200)}") was settled by that plan.` : "";
+      this.setInput(i.id, { status: "applied", decision: "included_in_plan", summary: `Taken into account by ${planningKey}.${note}`, taskKeys: [planningKey], question: null, error: null });
+      const tr = i.triageTaskId ? this.store.getTask(i.triageTaskId) : undefined;
+      if (tr && tr.status === "BLOCKED") this.cancelWithExecution(tr, `settled by ${planningKey}`, { decisionNeeded: null });
+      this.store.addEvent({ projectId, type: "project.input.applied", level: "decision", message: `User input #${i.seq} was taken into account by ${planningKey}`, data: { inputId: i.id } });
+    }
   }
 
   // =========================================================================
@@ -626,6 +1007,11 @@ export class Orchestrator {
         }
         continue;
       }
+      const stale = this.staleVerifyReason(task, p);
+      if (stale) {
+        this.cancelStaleVerify(task, stale, "being leased");
+        continue;
+      }
       const excluded = (task.input.excludeWorkers as string[] | undefined) ?? [];
       if (excluded.includes(workerId)) continue;
       // Normalised at scheduling time too: tasks stored before normalisation existed may carry prose.
@@ -676,6 +1062,14 @@ export class Orchestrator {
           limit: 5,
         });
         const resume = task.input.resume as { provider?: string; sessionId?: string } | undefined;
+        if (task.type === "planning") {
+          // The inputs this planner sees in its prompt: they are taken into account when its plan applies.
+          const inputsSeen = Math.max(0, ...this.store.listInputs(p.id).map((i) => i.seq));
+          if (task.input.inputsSeen !== inputsSeen) {
+            task.input = { ...task.input, inputsSeen };
+            this.store.updateTask(task.id, { input: task.input });
+          }
+        }
         if (task.type === "planning" && task.input.replan) {
           // Freeze the kept list shown to the planner: exactly this set is kept when its plan applies.
           // A retry of the replan keeps what earlier attempts already promised (the chain may have moved on since).
@@ -735,6 +1129,10 @@ export class Orchestrator {
         queuedAt: task.updatedAt,
         startedAt: now,
       });
+      if (task.type === TRIAGE) {
+        const inp = this.store.getInput(String(task.input.inputId ?? ""));
+        if (inp && inp.status !== "superseded" && inp.status !== "applied") this.setInput(inp.id, { status: "triaging", question: null, error: null });
+      }
       if (task.type === "bootstrap" && !p.homeWorkerId) {
         p = this.store.updateProject(p.id, { homeWorkerId: workerId });
         projects.set(p.id, p);
@@ -842,6 +1240,8 @@ export class Orchestrator {
         this.store.updateTask(task.id, { status: "CANCELLED", blockedReason: `stale plan ignored: ${stalePlan}` });
         this.store.addEvent({ projectId: task.projectId, taskId: task.id, type: "plan.superseded", level: "warn", message: `${task.key}: result ignored because the plan is stale (${stalePlan}); no tasks were created` });
         this.afterStalePlan(task.projectId);
+      } else if (c.status === "cancelled" && this.staleVerifyReason(fresh)) {
+        this.cancelStaleVerify(fresh, this.staleVerifyReason(fresh)!, "re-queued after its execution was cancelled");
       } else if (c.status === "cancelled") {
         this.store.updateTask(task.id, { status: "READY", attempts: Math.max(0, fresh.attempts - 1) });
       } else if (c.status === "failed") {
@@ -904,6 +1304,11 @@ export class Orchestrator {
       const ex = this.store.getExecution(t.leaseExecutionId);
       if (ex && ex.status === "running") this.store.updateExecution(ex.id, { status: "lost", endedAt: Date.now(), failureClass: "infrastructure_failure", error: reason });
     }
+    const stale = this.staleVerifyReason(t);
+    if (stale) {
+      this.cancelStaleVerify(t, stale, `re-queued after ${reason}`);
+      return;
+    }
     const interruptions = t.infraInterruptions + 1;
     if (interruptions > 5) {
       this.blockTask(t, `Interrupted ${interruptions} times by worker/infrastructure failures (${reason})`);
@@ -956,15 +1361,22 @@ export class Orchestrator {
       }
     }
 
+    this.scheduleTriage(this.store.getProject(projectId)!);
+
     const fresh = this.store.listTasks(projectId);
     const live = (types: TaskType[]) => fresh.filter((t) => types.includes(t.type) && !TERMINAL.includes(t.status));
     const project = this.store.getProject(projectId)!;
 
-    if ((project.phase === "IMPLEMENTATION" || project.phase === "REPAIR") && live(WORK_TYPES).length === 0 && live(["planning"]).length === 0) {
+    // A triage in progress may still add work, and a quality run or delivery still running from before a
+    // reopen must finish first (they use the integration worktree): the next cycle waits for both.
+    if ((project.phase === "IMPLEMENTATION" || project.phase === "REPAIR") && live(WORK_TYPES).length === 0 && live(["planning", TRIAGE]).length === 0 && !fresh.some((t) => (t.type === "quality" || t.type === "deliver") && t.leaseExecutionId)) {
       // Questions only the user can answer: no replan, no further cycles.
       const decisions = fresh.filter((t) => t.status === "BLOCKED" && typeof t.input.decisionNeeded === "string" && t.input.decisionNeeded);
-      if (decisions.length) {
-        this.blockProject(projectId, `Needs your decision: ${decisions.map((t) => `${t.key}: ${String(t.input.decisionNeeded)}`).join(" | ")}. Update the task or requirements, then Resume.`);
+      // Unanswered input questions hold verification even when their triage task is no longer blocked.
+      const questions = this.openQuestions(projectId).filter((i) => !decisions.some((t) => t.id === i.triageTaskId));
+      if (decisions.length || questions.length) {
+        const parts = [...decisions.map((t) => `${t.key}: ${String(t.input.decisionNeeded)}`), ...questions.map((i) => `user input #${i.seq}: ${i.question ?? ""}`)];
+        this.blockProject(projectId, `Needs your decision: ${parts.join(" | ")}. ${decisions.some((t) => t.type === TRIAGE) || questions.length ? "Answer with Add input (a new input supersedes the open question), or update" : "Update"} the task or requirements, then Resume.`);
         return;
       }
       const blockedWork = fresh.filter((t) => ["implement", "repair", "docs", "conflict"].includes(t.type) && t.status === "BLOCKED" && !t.input.replanned);
@@ -1047,7 +1459,15 @@ export class Orchestrator {
         return;
       }
       // The retrospective is informational; delivery itself must have succeeded.
-      if (deliver?.status === "COMPLETED" && d.every((t) => TERMINAL.includes(t.status))) this.completeProject(projectId);
+      if (deliver?.status === "COMPLETED" && d.every((t) => TERMINAL.includes(t.status)) && live([TRIAGE]).length === 0) {
+        // An unanswered question of a user input must not be skipped by completing the project.
+        const open = this.openQuestions(projectId);
+        if (open.length) {
+          this.blockProject(projectId, `Needs your decision: ${open.map((i) => `user input #${i.seq}: ${i.question ?? ""}`).join(" | ")}. Answer with Add input before the project can complete.`);
+          return;
+        }
+        this.completeProject(projectId);
+      }
     }
 
   }
@@ -1081,6 +1501,7 @@ export class Orchestrator {
           this.store.addEvent({ projectId: p.id, type: "decision.delivery", level: "decision", message: "Delivery will wait for your approval before the main branch is updated (requested in the assignment)" });
         }
         this.memory.put(p.id, "requirements.md", renderRequirements(p, a));
+        this.writeInputMemory(p.id); // the rewritten requirements keep the user-input sections
         this.memory.put(p.id, "product-specification.md", a.productSpecificationMarkdown);
         const criteria = a.acceptanceCriteria.map((x) => ({ id: x.id, text: x.text, requirementIds: x.requirementIds, verification: x.verification, mandatory: x.mandatory }));
         p.settings.acceptanceCriteria.forEach((text, i) => criteria.push({ id: `UAC${i + 1}`, text, requirementIds: [], verification: "inspection", mandatory: true }));
@@ -1140,6 +1561,11 @@ export class Orchestrator {
       case "planning": {
         const plan = PlanOutput.parse(out);
         this.applyPlan(p, task, plan, c);
+        this.markInputsPlanned(p.id, task.key, Number(task.input.inputsSeen ?? 0));
+        return;
+      }
+      case "input-triage": {
+        this.applyTriage(p, task, InputTriageOutput.parse(out), c);
         return;
       }
       case "implement":
@@ -1265,6 +1691,11 @@ export class Orchestrator {
         return;
       }
       case "quality": {
+        if (p.phase !== "QUALITY" || task.cycle !== (p.counters.qualityCycles ?? 0)) {
+          // Finished after the project was reopened for new work: recorded, superseded by the next cycle.
+          this.completeTask(task, c, { gates: c.gates, superseded: "project reopened; a new quality cycle runs after the new work" });
+          return;
+        }
         this.store.addGateResults(p.id, task.id, task.cycle, []); // marks the cycle in the timeline
         this.completeTask(task, c, { gates: c.gates, gui: out.gui, hasE2eTooling: out.hasE2eTooling, screenshots: out.screenshots, consoleReport: out.consoleReport });
         const screenshots = (out.screenshots as string[] | undefined) ?? [];
@@ -1300,6 +1731,10 @@ export class Orchestrator {
       }
       case "acceptance": {
         const a = AcceptanceOutput.parse(out);
+        if (p.phase !== "ACCEPTANCE" || task.cycle !== (p.counters.acceptanceCycles ?? 0)) {
+          this.completeTask(task, c, { overall: a.overall, summary: a.summary, superseded: "project reopened; acceptance runs again after the new work" });
+          return;
+        }
         this.completeTask(task, c, { overall: a.overall, summary: a.summary });
         this.applyAcceptance(p, task, a);
         return;
@@ -1382,20 +1817,7 @@ export class Orchestrator {
         `Invalid dependencies: ${invalid.join(", ")}. A task may depend only on other tasks of this plan (by key) or on COMPLETED/kept tasks, never on unfinished tasks that this plan replaces${completed.size ? ` (${truncateMiddle([...completed].join(", "), 600)})` : ""}, never on itself.`,
       );
     }
-    // Cycle detection (Kahn) over the new tasks.
-    const nodes = [...deps.keys()];
-    const indeg = new Map(nodes.map((n) => [n, deps.get(n)!.filter((d) => deps.has(d)).length]));
-    const queue = nodes.filter((n) => indeg.get(n) === 0);
-    let seen = 0;
-    while (queue.length) {
-      const n = queue.shift()!;
-      seen++;
-      for (const m of nodes) if (deps.get(m)!.includes(n)) {
-        indeg.set(m, indeg.get(m)! - 1);
-        if (indeg.get(m) === 0) queue.push(m);
-      }
-    }
-    if (seen !== nodes.length) throw new Error("The task graph contains a circular dependency. Produce an acyclic plan.");
+    assertAcyclic(deps);
 
     this.store.tx(() => this.writePlan(p, task, plan, c, { isReplan, keyMap, deps, droppedDeps }));
   }
@@ -1434,24 +1856,8 @@ export class Orchestrator {
     const projectCaps = this.projectCaps(p.id);
     const created: Task[] = [];
     for (const t of workTasks) {
-      const role = t.role.trim().toLowerCase().replace(/\s+/g, "-");
-      const isDocs = /doc/.test(role);
       const key = keyMap.get(t.key)!;
-      created.push(
-        this.addTask(p, {
-          key,
-          type: isDocs ? "docs" : "implement",
-          title: t.title,
-          description: t.description,
-          role,
-          acceptanceCriteria: t.acceptanceCriteria,
-          dependencies: deps.get(key) ?? [],
-          priority: Math.max(1, Math.min(99, t.priority)),
-          requiredCaps: [...new Set([...caps(t.requiredCapabilities), ...projectCaps])],
-          complexity: t.complexity,
-          skills: t.skills,
-        }),
-      );
+      created.push(this.addPlannedTask(p, t, key, deps.get(key) ?? [], projectCaps));
     }
     const all = this.store.listTasks(p.id);
     if (!created.some((t) => t.type === "docs") && !all.some((t) => t.type === "docs" && t.status === "COMPLETED")) {
@@ -1478,6 +1884,24 @@ export class Orchestrator {
     this.store.updateProject(p.id, { phase: "IMPLEMENTATION" });
     this.completeTask(task, c, { tasks: created.length, notes: plan.notes });
     this.store.addEvent({ projectId: p.id, type: "plan.created", level: "decision", message: `${isReplan ? "Replan" : "Plan"}: ${created.length} task(s) scheduled` });
+  }
+
+  /** Creates one implement/docs task from a planner (or triage) task description. */
+  private addPlannedTask(p: Project, t: PlannedTask, key: string, dependencies: string[], projectCaps: string[]): Task {
+    const role = t.role.trim().toLowerCase().replace(/\s+/g, "-");
+    return this.addTask(p, {
+      key,
+      type: /doc/.test(role) ? "docs" : "implement",
+      title: t.title,
+      description: t.description,
+      role,
+      acceptanceCriteria: t.acceptanceCriteria,
+      dependencies,
+      priority: Math.max(1, Math.min(99, t.priority)),
+      requiredCaps: [...new Set([...normalizeCapabilities(t.requiredCapabilities).caps, ...projectCaps])],
+      complexity: t.complexity,
+      skills: t.skills,
+    });
   }
 
   private requestReview(p: Project, target: Task, implementerProvider: string | null): void {
@@ -1708,6 +2132,14 @@ export class Orchestrator {
     const p = this.mustProject(task.projectId);
     const cls = c.failureClass ?? "unknown";
     const error = c.error ?? "unknown error";
+    const stale = this.staleVerifyReason(task, p);
+    if (stale) {
+      // Never retried: a stale delivery could fast-forward main to unverified work, a stale quality run
+      // would run next to the current cycle. Not counted against any budget.
+      this.store.updateExecution(ex.id, { status: "failed", failureClass: cls, error: truncateMiddle(error, 20_000) });
+      this.cancelStaleVerify(task, stale, `retrying after it failed (${cls})`);
+      return;
+    }
     // The execution carries the reason (dashboard, retry prompt's previous failures), also when the
     // agent run itself succeeded but its result was rejected (no changes, incomplete, invalid output).
     const fp = ex.status === "failed" && ex.fingerprint ? ex.fingerprint : failureFingerprint(cls, error);
@@ -1799,6 +2231,10 @@ export class Orchestrator {
   private blockTask(task: Task, reason: string): void {
     this.store.updateTask(task.id, { status: "BLOCKED", blockedReason: reason, leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
     this.store.addEvent({ projectId: task.projectId, taskId: task.id, type: "task.blocked", level: "error", message: `${task.key} blocked: ${truncateMiddle(reason, 400)}` });
+    if (task.type === TRIAGE) {
+      const inp = this.store.getInput(String(task.input.inputId ?? ""));
+      if (inp && inp.status !== "superseded" && inp.status !== "applied") this.setInput(inp.id, { status: "failed", error: truncateMiddle(reason, 2000) });
+    }
     const ki = this.memory.get(task.projectId, "known-issues.md") ?? "# Known issues\n";
     this.memory.put(task.projectId, "known-issues.md", `${ki.replace("_None recorded yet._\n", "")}\n## ${task.key}: ${task.title}\n\n${reason}\n`);
     // A blocked target of a review/integration cycle unblocks its helper tasks.
@@ -1874,7 +2310,8 @@ export class Orchestrator {
 
   private promptInputs(p: Project, task: Task) {
     const docs: Record<string, string | null> = {};
-    for (const d of ["product-specification.md", "architecture.md", "commands.json"]) docs[d] = this.memory.get(p.id, d);
+    // The user inputs have their own prompt section: never repeat the sections appended to a memory doc.
+    for (const d of ["product-specification.md", "architecture.md", "commands.json"]) docs[d] = this.memory.get(p.id, d)?.split(INPUTS_MARKER)[0] ?? null;
     const prev = this.store
       .listExecutions({ taskId: task.id, limit: 5 })
       .filter((e) => e.status === "failed")
@@ -1887,7 +2324,17 @@ export class Orchestrator {
       .listLessons(50)
       .filter((l) => l.status === "accepted")
       .map((l) => l.text);
-    return { project: p, task, docs, criteria: this.store.listCriteria(p.id), tasks: this.store.listTasks(p.id), previousFailures: prev, references: refs, lessons };
+    const userInputs = this.store.listInputs(p.id).map((i) => ({
+      seq: i.seq,
+      createdAt: i.createdAt,
+      text: i.text,
+      status: i.status,
+      decision: i.decision,
+      summary: i.summary,
+      question: i.question,
+      attachments: i.attachments.map((a) => ({ name: a.name, content: this.store.getDoc(p.id, a.path) ?? "" })),
+    }));
+    return { project: p, task, docs, criteria: this.store.listCriteria(p.id), tasks: this.store.listTasks(p.id), previousFailures: prev, references: refs, lessons, userInputs };
   }
 
   historySummary(projectId: string): string {
@@ -1930,6 +2377,72 @@ export class Orchestrator {
 }
 
 export class NotFoundError extends Error {}
+
+/** Kahn's algorithm over new tasks (dependencies outside `deps` are already satisfied or validated). */
+function assertAcyclic(deps: Map<string, string[]>): void {
+  const nodes = [...deps.keys()];
+  const indeg = new Map(nodes.map((n) => [n, deps.get(n)!.filter((d) => deps.has(d)).length]));
+  const queue = nodes.filter((n) => indeg.get(n) === 0);
+  let seen = 0;
+  while (queue.length) {
+    const n = queue.shift()!;
+    seen++;
+    for (const m of nodes) if (deps.get(m)!.includes(n)) {
+      indeg.set(m, indeg.get(m)! - 1);
+      if (indeg.get(m) === 0) queue.push(m);
+    }
+  }
+  if (seen !== nodes.length) throw new Error("The task graph contains a circular dependency. Produce an acyclic plan.");
+}
+
+/**
+ * Validates tasks a triage adds next to the existing work (nothing is cancelled): keys unique and
+ * never the key of an existing (COMPLETED or unfinished) task; cancelled keys get a suffix.
+ * Dependencies may point to new tasks or existing non-cancelled tasks; unknown keys are dropped
+ * (reported), a dependency on a cancelled task or on itself is invalid. Invalid input throws.
+ */
+export function validateAddedTasks(existing: Task[], tasks: PlannedTask[]): { keyMap: Map<string, string>; deps: Map<string, string[]>; droppedDeps: string[] } {
+  const liveKeys = new Set(existing.filter((t) => t.status !== "CANCELLED").map((t) => t.key));
+  const slugs = tasks.map((t, i) => slugify(t.key, 30) || `t${i + 1}`);
+  const dupes = [...new Set([...tasks.map((t) => t.key).filter((k, i, a) => a.indexOf(k) !== i), ...slugs.filter((k, i, a) => a.indexOf(k) !== i)])];
+  if (dupes.length) throw new Error(`Duplicate task keys: ${dupes.join(", ")}. Every new task needs a unique key.`);
+  const reused = [...new Set(slugs.filter((k) => liveKeys.has(k)))];
+  if (reused.length) {
+    throw new Error(`Task key(s) ${reused.join(", ")} are already used by existing tasks (COMPLETED work stays done; unfinished tasks keep running). Give every new task a new key.`);
+  }
+  const reserved = new Set(existing.map((t) => t.key));
+  const keyMap = new Map<string, string>();
+  const used = new Set<string>();
+  tasks.forEach((t, i) => {
+    let k = slugs[i];
+    while (reserved.has(k) || used.has(k)) k = `${k}-n`;
+    used.add(k);
+    keyMap.set(t.key, k);
+    keyMap.set(slugs[i], k);
+  });
+  const deps = new Map<string, string[]>();
+  const invalid: string[] = [];
+  const droppedDeps: string[] = [];
+  for (const t of tasks) {
+    const own = keyMap.get(t.key)!;
+    const resolved: string[] = [];
+    for (const d of t.dependsOn) {
+      const r = keyMap.get(d) ?? keyMap.get(slugify(d, 30)) ?? (liveKeys.has(d) ? d : null);
+      if (!r && !reserved.has(d)) droppedDeps.push(`${t.key} -> ${d}`);
+      else if (!r || r === own) invalid.push(`${t.key} -> ${d}`);
+      else if (!resolved.includes(r)) resolved.push(r);
+    }
+    deps.set(own, resolved);
+  }
+  if (invalid.length) {
+    throw new Error(`Invalid dependencies: ${invalid.join(", ")}. A new task may depend only on other new tasks (by key) or on existing tasks that are not cancelled, never on itself.`);
+  }
+  assertAcyclic(deps);
+  return { keyMap, deps, droppedDeps };
+}
+
+/** Separates the user-input sections the studio appends to requirements.md from the rest. */
+const INPUTS_MARKER = "<!-- studio:user-inputs (maintained by the studio) -->";
 
 function isAgentType(t: TaskType): boolean {
   return !["bootstrap", "integrate", "quality", "deliver", "preview"].includes(t);

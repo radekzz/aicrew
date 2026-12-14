@@ -2,8 +2,8 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
-import { ensureConfigFile, findRepoRoot, loadConfig, studioHome, type StudioConfig } from "@aicrew/shared";
+import { basename, join, resolve } from "node:path";
+import { ensureConfigFile, findRepoRoot, inputAttachmentNameProblem, loadConfig, sanitizeAttachmentName, studioHome, type StudioConfig } from "@aicrew/shared";
 import { Store } from "@aicrew/persistence";
 import { sandboxSupport } from "@aicrew/security";
 import { createProviderRegistry } from "@aicrew/providers";
@@ -269,11 +269,39 @@ async function project(): Promise<void> {
     console.log(c.bold(`${d.project.name}: ${d.project.status} / ${d.project.phase}`));
     if (d.project.blocker) console.log(c.err(d.project.blocker));
     for (const t of d.tasks) console.log(`  ${t.status.padEnd(16)} ${t.type.padEnd(16)} ${t.key} ${c.dim(`(attempts ${t.attempts})`)}`);
+  } else if (sub === "input") {
+    const id = process.argv[4];
+    const text = arg("text");
+    if (!id || id.startsWith("--") || !text) {
+      console.error('usage: studio project input ID --text "..." [--file PATH]...');
+      process.exit(1);
+    }
+    // Every --file is attached as a text file (the server rejects binary content and unsupported types).
+    const attachments: Array<{ name: string; content: string }> = [];
+    process.argv.forEach((a, i) => {
+      if (a !== "--file") return;
+      const path = process.argv[i + 1];
+      if (!path) throw new Error("--file needs a path");
+      const name = sanitizeAttachmentName(basename(path));
+      const problem = inputAttachmentNameProblem(name);
+      if (problem) throw new Error(`${path}: ${problem}`);
+      if (name !== basename(path)) console.log(c.dim(`${basename(path)} is attached as ${name}`));
+      attachments.push({ name, content: readFileSync(resolve(path), "utf8") });
+    });
+    const r = (await api(`/api/projects/${id}/inputs`, { text, attachments })) as { seq: number; status: string };
+    console.log(c.ok(`input #${r.seq} added (${r.status}); the crew triages it next`));
+  } else if (sub === "inputs") {
+    if (!process.argv[4] || process.argv[4].startsWith("--")) {
+      console.error("usage: studio project inputs ID");
+      process.exit(1);
+    }
+    const rs = (await api(`/api/projects/${process.argv[4]}/inputs`)) as Array<{ seq: number; status: string; decision: string | null; summary: string | null; question: string | null; taskKeys: string[] }>;
+    for (const r of rs) console.log(`#${String(r.seq).padEnd(4)} ${r.status.padEnd(15)} ${(r.decision ?? "").padEnd(16)} ${r.question ?? r.summary ?? ""}${r.taskKeys.length ? c.dim(` [${r.taskKeys.join(", ")}]`) : ""}`);
   } else if (["pause", "resume", "cancel", "start"].includes(sub ?? "")) {
     await api(`/api/projects/${process.argv[4]}/${sub}`, {});
     console.log(c.ok(`${sub} sent`));
   } else {
-    console.log("usage: studio project create --name N (--assignment TEXT | --file F) [--path EXISTING_DIR | --repo URL | --dir NEW_FOLDER] [--workflow standard|prototype|thorough|game] [--settings JSON] | list | status ID | pause|resume|cancel ID");
+    console.log("usage: studio project create --name N (--assignment TEXT | --file F) [--path EXISTING_DIR | --repo URL | --dir NEW_FOLDER] [--workflow standard|prototype|thorough|game] [--settings JSON] | list | status ID | pause|resume|cancel ID | input ID --text TEXT [--file PATH]... | inputs ID");
   }
 }
 
@@ -310,7 +338,7 @@ async function main(): Promise<void> {
   start      standalone mode: control plane + local worker + dashboard
   server     control plane only (distributed mode)
   worker     worker only; connects to STUDIO_SERVER_URL with STUDIO_WORKER_TOKEN
-  project    create | list | status | pause | resume | cancel`);
+  project    create | list | status | pause | resume | cancel | input | inputs`);
   }
 }
 

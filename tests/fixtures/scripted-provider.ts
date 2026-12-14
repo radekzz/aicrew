@@ -18,6 +18,10 @@ export interface ScriptState {
   injectFailingTest: boolean;
   /** delay per call in ms (lets tests interrupt executions) */
   delayMs: number;
+  /** output of the next input triages (default: no_change) */
+  triage?: Record<string, unknown> | null;
+  /** prompts seen per task key (latest) */
+  prompts?: Record<string, string>;
 }
 
 export function state(): ScriptState {
@@ -58,6 +62,7 @@ export class ScriptedProvider implements AIProvider {
     const type = m?.[1] ?? "unknown";
     const key = m?.[2] ?? "?";
     st.calls.push({ provider: this.id, type, key });
+    (st.prompts ??= {})[key] = req.prompt;
     req.onEvent?.({ stream: "stdout", text: `[${this.id}] working on ${type} ${key}` });
     if (st.delayMs) await new Promise((r) => setTimeout(r, st.delayMs));
     const ok = (output: Record<string, unknown>): AgentExecutionResult => ({ status: "succeeded", output, text: "done", sessionId: null, failureClass: null, error: null, retryAfterMs: null, usage: empty, durationMs: 5 });
@@ -104,7 +109,14 @@ export class ScriptedProvider implements AIProvider {
           cancelTaskKeys: [],
           notes: "two tasks",
         });
+      case "input-triage":
+        return ok(st.triage ?? { decision: "no_change", summary: "nothing to do", tasks: null, criteria: null, question: null });
       case "implement": {
+        if (key !== "core") {
+          // Work added later (e.g. by an input triage): a small file of its own.
+          write(req.cwd, `notes/${key}.md`, `# ${key}\n\nAdded for task ${key}.\n`);
+          return impl(`added notes/${key}.md`, [`notes/${key}.md`]);
+        }
         write(req.cwd, "package.json", JSON.stringify({ name: "slugify-lib", version: "1.0.0", type: "module", scripts: { test: "node --test" } }, null, 2));
         write(req.cwd, "src/slugify.js", "export function slugify(text) {\n  return text.trim().toLowerCase().split(/[^a-z0-9]+/).filter(Boolean).join('-');\n}\n");
         write(req.cwd, "test/slugify.test.js", "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { slugify } from '../src/slugify.js';\n\ntest('hello world', () => assert.equal(slugify('Hello World'), 'hello-world'));\n");

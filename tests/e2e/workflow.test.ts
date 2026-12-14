@@ -35,6 +35,7 @@ let cfg: StudioConfig;
 let cp: ControlPlane;
 let worker: WorkerRuntime;
 const quiet = { logger: false as const };
+let completedId: string | null = null;
 
 async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
   const r = await fetch(`${cfg.serverUrl}${path}`, {
@@ -179,5 +180,43 @@ describe("autonomous workflow (scripted provider)", () => {
     // No real AI provider was used.
     expect(d.executions.every((e) => !e.provider || e.provider.startsWith("fake-"))).toBe(true);
     void homedir;
+    completedId = project.id;
   }, 300_000);
+
+  it("an input reopens the delivered project: the triage adds a task without replanning, verification and delivery run again", async () => {
+    expect(completedId).toBeTruthy();
+    const id = completedId!;
+    const s = state();
+    s.triage = {
+      decision: "add_tasks",
+      summary: "One extra task covers the request.",
+      tasks: [{ key: "changelog", title: "Changelog", description: "Add a changelog note", role: "backend-developer", acceptanceCriteria: ["notes/changelog.md exists"], dependsOn: ["core"], priority: 50, requiredCapabilities: [], complexity: "light", skills: [] }],
+      criteria: null,
+      question: null,
+    };
+    const before = await api<{ tasks: Array<{ key: string; status: string }> }>(`/api/projects/${id}`);
+    const input = await api<{ seq: number; status: string }>(`/api/projects/${id}/inputs`, { text: "Please also keep a changelog.", attachments: [{ name: "changelog-format.md", content: "# Format\n\n- one line per change" }] });
+    expect(input).toMatchObject({ seq: 1, status: "pending" });
+    const final = await waitFor(async () => {
+      const d = await api<{ project: { status: string; blocker: string | null }; inputs: Array<{ status: string; taskKeys: string[] }> }>(`/api/projects/${id}`);
+      if (d.project.status === "blocked") throw new Error(`blocked: ${d.project.blocker}`);
+      return d.project.status === "completed" && d.inputs[0]?.status === "applied" ? d : null;
+    }, 150_000, "reopened project completion");
+    expect(final.inputs[0].taskKeys).toEqual(["changelog"]);
+    const d = await api<{ tasks: Array<{ key: string; type: string; status: string }>; events: Array<{ type: string }> }>(`/api/projects/${id}`);
+    expect(d.tasks.find((t) => t.key === "changelog")?.status).toBe("COMPLETED");
+    expect(d.tasks.find((t) => t.key === "input-1-triage")?.status).toBe("COMPLETED");
+    // Nothing was cancelled or replanned: every task completed before is still completed.
+    for (const t of before.tasks.filter((x) => x.status === "COMPLETED")) expect(d.tasks.find((x) => x.key === t.key)?.status).toBe("COMPLETED");
+    expect(d.tasks.some((t) => t.key.startsWith("replan-"))).toBe(false);
+    expect(d.events.map((e) => e.type)).toEqual(expect.arrayContaining(["project.input.received", "project.reopened", "project.input.triaged", "project.input.applied"]));
+    expect(d.tasks.filter((t) => t.type === "quality").length).toBeGreaterThanOrEqual(3);
+    // Later agents saw the input in their prompt, and it is in the requirements memory.
+    expect(s.prompts?.changelog).toContain("Please also keep a changelog.");
+    expect(s.prompts?.changelog).toContain("one line per change");
+    const memDir = join(cfg.dataDir, id, "project-memory");
+    expect(readFileSync(join(memDir, "requirements.md"), "utf8")).toMatch(/## User input 1 \(/);
+    const repo = join(cfg.projectsDir, (await api<{ project: { slug: string } }>(`/api/projects/${id}`)).project.slug);
+    expect(existsSync(join(repo, "notes/changelog.md"))).toBe(true); // delivered to main again
+  }, 200_000);
 });

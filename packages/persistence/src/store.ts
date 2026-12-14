@@ -8,6 +8,7 @@ import {
   safeJsonParse,
   type GateResult,
   type Phase,
+  type ProjectInputRecord,
   type ProjectSettings,
   type ProjectStatus,
   type ProviderStatus,
@@ -234,6 +235,7 @@ function mapRow<T>(row: Row | undefined, json: string[] = [], bools: string[] = 
 const PROJECT_JSON = ["settings", "commands", "counters"];
 const TASK_JSON = ["acceptanceCriteria", "dependencies", "requiredCaps", "skills", "input", "result", "validation"];
 const EXEC_JSON = ["usage"];
+const INPUT_JSON = ["attachments", "taskKeys"];
 const WORKER_JSON = ["capabilities", "providers", "schedule", "resources"];
 
 function toDb(value: unknown): SQLInputValue {
@@ -696,6 +698,53 @@ export class Store {
     return this.db
       .prepare("SELECT path, version, updated_at AS updatedAt, LENGTH(content) AS size FROM memory_docs WHERE project_id = ? ORDER BY path")
       .all(projectId) as never;
+  }
+
+  // ----- user inputs ------------------------------------------------------
+
+  /** Adds a user input with the next sequence number of its project. */
+  createInput(i: Pick<ProjectInputRecord, "projectId" | "text"> & Partial<ProjectInputRecord>): ProjectInputRecord {
+    const ts = now();
+    const seq = ((this.db.prepare("SELECT MAX(seq) AS m FROM project_inputs WHERE project_id = ?").get(i.projectId) as { m: number | null }).m ?? 0) + 1;
+    const row = { id: newId("inp"), seq, attachments: [], status: "pending", decision: null, summary: null, taskKeys: [], triageTaskId: null, question: null, error: null, ...i, createdAt: ts, updatedAt: ts };
+    this.insert("project_inputs", row as Row);
+    const created = this.getInput(row.id)!;
+    this.emit("input", created.projectId, created);
+    return created;
+  }
+
+  getInput(id: string): ProjectInputRecord | undefined {
+    return mapRow<ProjectInputRecord>(this.db.prepare("SELECT * FROM project_inputs WHERE id = ?").get(id) as Row, INPUT_JSON);
+  }
+
+  listInputs(projectId: string): ProjectInputRecord[] {
+    return (this.db.prepare("SELECT * FROM project_inputs WHERE project_id = ? ORDER BY seq").all(projectId) as Row[]).map((r) => mapRow<ProjectInputRecord>(r, INPUT_JSON)!);
+  }
+
+  updateInput(id: string, patch: Partial<ProjectInputRecord>): ProjectInputRecord {
+    this.update("project_inputs", id, { ...patch, updatedAt: now() });
+    const i = this.getInput(id)!;
+    this.emit("input", i.projectId, i);
+    return i;
+  }
+
+  // ----- acceptance criteria edits -------------------------------------------
+
+  /** Adds or changes one project acceptance criterion; a changed text is verified again. */
+  upsertCriterion(projectId: string, c: Omit<CriterionRow, "projectId" | "updatedAt" | "status" | "evidence">): void {
+    this.db
+      .prepare(
+        `INSERT INTO acceptance_criteria (id, project_id, text, requirement_ids, verification, mandatory, status, evidence, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'unverified', NULL, ?)
+         ON CONFLICT(project_id, id) DO UPDATE SET text = excluded.text, verification = excluded.verification, mandatory = excluded.mandatory, status = 'unverified', evidence = NULL, updated_at = excluded.updated_at`,
+      )
+      .run(c.id, projectId, c.text, JSON.stringify(c.requirementIds), c.verification, c.mandatory ? 1 : 0, now());
+    this.emit("criteria", projectId, {});
+  }
+
+  deleteCriterion(projectId: string, id: string): boolean {
+    const r = this.db.prepare("DELETE FROM acceptance_criteria WHERE project_id = ? AND id = ?").run(projectId, id);
+    this.emit("criteria", projectId, {});
+    return Number(r.changes) > 0;
   }
 
   // ----- agent roles ------------------------------------------------------

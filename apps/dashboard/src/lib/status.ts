@@ -59,6 +59,11 @@ const MAP: Record<string, Tone> = {
   open: "red",
   resolved: "green",
   superseded: "slate",
+  // user inputs
+  pending: "slate",
+  triaging: "blue",
+  applied: "green",
+  needs_decision: "violet",
   // lessons
   proposed: "amber",
   accepted: "green",

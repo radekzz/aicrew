@@ -10,6 +10,7 @@ import { EmptyState } from "@/components/ui/misc";
 import { EventRow } from "@/components/shared/EventRow";
 import { WorkflowGraph } from "@/features/lazy";
 import { ExecutionTimeline } from "./ExecutionTimeline";
+import { InputsPanel } from "./ProjectInputs";
 
 function Panel({ title, icon, count, children, empty, emptyText }: { title: string; icon: ReactNode; count?: number; children: ReactNode; empty: boolean; emptyText: string }) {
   return (
@@ -143,6 +144,8 @@ export function MissionControl({ data, onOpenTask, selectedTask }: { data: Proje
           )}
         </div>
       </Card>
+
+      <InputsPanel data={data} onOpenTask={onOpenTask} />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Panel title="Current decisions" icon={<Lightbulb />} count={decisions.length} empty={!decisions.length} emptyText="No decisions recorded yet">

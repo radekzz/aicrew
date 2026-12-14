@@ -41,6 +41,7 @@ function keysFor(e: LiveEvent): QueryKey[] {
     case "finding":
     case "artifact":
     case "criteria":
+    case "input":
       return proj;
     case "execution":
       return [...proj, ["metrics"], ["providers"], ["executions"]];
