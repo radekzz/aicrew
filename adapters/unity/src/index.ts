@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import {
   CommandAdapter,
   fileExists,
   findFiles,
+  IGNORED_DIRS,
   parseTestCounts,
   runStep,
   runTests,
@@ -32,10 +33,81 @@ function readText(path: string): string {
   }
 }
 
-/** Reads `m_EditorVersion` from ProjectSettings/ProjectVersion.txt. */
-export function unityProjectVersion(workspace: string): string | null {
-  const m = readText(join(workspace, "ProjectSettings", "ProjectVersion.txt")).match(/^m_EditorVersion:\s*(\S+)/m);
+const isUnityProjectDir = (dir: string) => fileExists(dir, "ProjectSettings", "ProjectVersion.txt") && fileExists(dir, "Assets");
+
+/**
+ * Directories never searched for a nested Unity project: the shared scan ignore list plus Unity and
+ * native build outputs. Compared case-insensitively (Build/build, Builds/builds).
+ */
+const SKIP_PROJECT_SEARCH = new Set([...IGNORED_DIRS, "Logs", "Builds", "Pods", "DerivedData", "target", "out", "vendor"].map((d) => d.toLowerCase()));
+
+function subdirs(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !SKIP_PROJECT_SEARCH.has(e.name.toLowerCase()))
+      .map((e) => join(dir, e.name));
+  } catch {
+    return [];
+  }
+}
+
+const byCodePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * All Unity projects (ProjectSettings/ProjectVersion.txt + Assets) in the workspace: the workspace
+ * itself when it is one, else its subfolders up to depth 2 (repositories that keep the Unity
+ * project next to other folders, e.g. `unity-game/`). Sorted shallowest first, then by code point.
+ */
+export function findUnityProjects(workspace: string): string[] {
+  if (isUnityProjectDir(workspace)) return [workspace];
+  const found: string[] = [];
+  for (const d1 of subdirs(workspace)) {
+    if (isUnityProjectDir(d1)) {
+      found.push(d1);
+      continue; // nested projects inside a Unity project are not searched
+    }
+    for (const d2 of subdirs(d1)) if (isUnityProjectDir(d2)) found.push(d2);
+  }
+  const depth = (p: string) => relative(workspace, p).split(/[\\/]/).length;
+  return found.sort((a, b) => depth(a) - depth(b) || byCodePoint(a, b));
+}
+
+/** The Unity project directory of a workspace (the workspace or a subfolder up to depth 2), or null. */
+export function unityProjectRoot(workspace: string): string | null {
+  return findUnityProjects(workspace)[0] ?? null;
+}
+
+/** The directory the adapter treats as the Unity project: the detected root, else the workspace itself. */
+const projectDir = (workspace: string) => unityProjectRoot(workspace) ?? workspace;
+
+/** Root files that mark another ecosystem; a repository with one of them is not claimed for a nested Unity project. */
+const ECOSYSTEM_FILES = new Set([
+  "package.json", "pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile", "go.mod", "Cargo.toml",
+  "pubspec.yaml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "Gemfile", "composer.json",
+  "CMakeLists.txt", "Package.swift", "global.json", "Directory.Build.props",
+]);
+const ECOSYSTEM_EXT_RE = /\.(sln|slnx|csproj|fsproj|vbproj|uproject|xcodeproj|xcworkspace)$/i;
+
+/** True when the repository root carries a marker of another ecosystem (Node, Python, .NET, Unreal, Go, Rust ...). */
+export function hasOtherEcosystemMarker(workspace: string): boolean {
+  try {
+    return readdirSync(workspace).some((n) => ECOSYSTEM_FILES.has(n) || ECOSYSTEM_EXT_RE.test(n));
+  } catch {
+    return false;
+  }
+}
+
+function versionIn(dir: string): string | null {
+  const m = readText(join(dir, "ProjectSettings", "ProjectVersion.txt")).match(/^m_EditorVersion:\s*(\S+)/m);
   return m ? m[1] : null;
+}
+
+/**
+ * Reads `m_EditorVersion` from ProjectSettings/ProjectVersion.txt of the Unity project in the
+ * workspace (see unityProjectRoot), falling back to the workspace itself.
+ */
+export function unityProjectVersion(workspace: string): string | null {
+  return versionIn(projectDir(workspace));
 }
 
 const majorMinor = (v: string) => v.split(".").slice(0, 2).join(".");
@@ -168,6 +240,10 @@ interface TestAssemblies {
 
 /** Finds test assemblies (asmdefs referencing the Unity Test Framework) and legacy Editor test folders. */
 export function unityTestAssemblies(workspace: string): TestAssemblies {
+  return testAssembliesIn(projectDir(workspace));
+}
+
+function testAssembliesIn(workspace: string): TestAssemblies {
   const res: TestAssemblies = { editMode: false, playMode: false };
   for (const rel of findFiles(workspace, (r) => /^(Assets|Packages)[\\/].*\.asmdef$/.test(r), 10, 500)) {
     const text = readText(join(workspace, rel));
@@ -190,6 +266,10 @@ export function unityTestAssemblies(workspace: string): TestAssemblies {
 
 /** Finds a static parameterless editor method that calls BuildPipeline.BuildPlayer (for -executeMethod). */
 export function findUnityBuildMethod(workspace: string): string | null {
+  return buildMethodIn(projectDir(workspace));
+}
+
+function buildMethodIn(workspace: string): string | null {
   const files = findFiles(workspace, (r) => /^Assets[\\/](.*[\\/])?Editor[\\/].*\.cs$/.test(r), 10, 500);
   for (const rel of files) {
     const text = readText(join(workspace, rel));
@@ -239,7 +319,29 @@ export function classifyUnityEnvironment<T extends CommandResult>(r: T, label: s
   return { ...r, status: "blocked", summary: `${label}: ${TRANSIENT_ENVIRONMENT_FAILURE}: the C# compiler server could not open Unity's response files (error CS2011 on Library/Bee/*.rsp); not a code error` };
 }
 
-const q = (s: string) => `"${s.replace(/"/g, '\\"')}"`;
+/**
+ * Timeouts of Unity runs (editor start, asset import and compilation of a cold Library/ take tens
+ * of minutes). They also apply to project command overrides (e.g. `bash unity-game/tools/build.sh`),
+ * which run the same editor. ctx.timeoutMs is a generic default for command adapters; it is only
+ * honoured when it is larger, because a shorter limit would abort a normal Unity run as "timed out".
+ * Lint is not a Unity run and keeps the default timeout.
+ */
+export const UNITY_TIMEOUTS = { compile: 60 * 60_000, build: 60 * 60_000, tests: 90 * 60_000 } as const;
+
+export function unityTimeout(ctx: Pick<AdapterContext, "timeoutMs">, kind: keyof typeof UNITY_TIMEOUTS): number {
+  return Math.max(UNITY_TIMEOUTS[kind], ctx.timeoutMs ?? 0);
+}
+
+/**
+ * Quotes a path for the command shell. POSIX (/bin/sh): single quotes, so `$`, backticks and `"` in a
+ * folder name are literal. Windows (cmd.exe): double quotes; paths cannot contain `"` there, and
+ * cmd.exe does not treat single quotes as quoting.
+ */
+export function shellQuote(s: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? `"${s}"` : `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+const q = (s: string) => shellQuote(s);
 
 function unityWritableDirs(): string[] {
   const h = homedir();
@@ -259,16 +361,21 @@ export class UnityAdapter extends CommandAdapter {
   name = "Unity";
   priority = 60;
 
+  /**
+   * A Unity project at the workspace root is always claimed. A nested one (subfolder up to depth 2)
+   * only when the root has no marker of another ecosystem, so a Node/Python/.NET repository with a
+   * Unity sample folder keeps its own adapter. A project explicitly set to the unity adapter gets the
+   * subfolder handling regardless (discoverCapabilities and the gates search for the project).
+   */
   async detect(workspace: string): Promise<boolean> {
-    return fileExists(workspace, "ProjectSettings", "ProjectVersion.txt") && fileExists(workspace, "Assets");
+    const root = unityProjectRoot(workspace);
+    if (root === null) return false;
+    return root === workspace || !hasOtherEcosystemMarker(workspace);
   }
 
-  private editor(workspace: string): UnityEditorLocation {
-    return locateUnityEditor(unityProjectVersion(workspace));
-  }
-
-  private paths(workspace: string, artifactsDir: string | undefined) {
-    const dir = artifactsDir ?? join(workspace, "Logs", "aicrew");
+  /** `unityDir` is the Unity project directory (resolved once per call by inspect()). */
+  private paths(unityDir: string, artifactsDir: string | undefined) {
+    const dir = artifactsDir ?? join(unityDir, "Logs", "aicrew");
     return {
       dir,
       editResults: join(dir, "editmode-results.xml"),
@@ -280,38 +387,57 @@ export class UnityAdapter extends CommandAdapter {
     };
   }
 
-  private cmd(exe: string, workspace: string, args: string): string {
-    return `${q(exe)} -batchmode ${args} -projectPath ${q(workspace)}`;
+  /** Editor command line; -projectPath is the Unity project dir, while commands run with cwd = workspace (repo root). */
+  private cmd(exe: string, unityDir: string, args: string): string {
+    return `${q(exe)} -batchmode ${args} -projectPath ${q(unityDir)}`;
   }
 
   async discoverCapabilities(workspace: string, ctx?: Partial<AdapterContext>): Promise<ProjectCapabilities> {
-    const version = unityProjectVersion(workspace);
+    return this.inspect(workspace, ctx).caps;
+  }
+
+  /** Scans the workspace once: Unity project dir, editor, build method and capabilities. */
+  private inspect(workspace: string, ctx?: Partial<AdapterContext>): { caps: ProjectCapabilities; dir: string; editorPath: string | null; scripted: boolean } {
+    const projects = findUnityProjects(workspace);
+    const dir = projects[0] ?? workspace;
+    const version = versionIn(dir);
     const loc = locateUnityEditor(version);
-    const tests = unityTestAssemblies(workspace);
-    const buildMethod = findUnityBuildMethod(workspace);
-    const p = this.paths(workspace, ctx?.artifactsDir);
+    const tests = testAssembliesIn(dir);
+    const buildMethod = buildMethodIn(dir);
+    const p = this.paths(dir, ctx?.artifactsDir);
     const notes: string[] = [];
     const blockers: string[] = [];
+    const rel = relative(workspace, dir);
+    if (rel) notes.push(`Unity project in subfolder ${rel}/ (commands run from the repository root with -projectPath ${rel}).`);
+    if (projects.length > 1) notes.push(`Several Unity projects found (${projects.map((d) => relative(workspace, d) || ".").join(", ")}); using ${rel || "."}.`);
     if (version) notes.push(`Project editor version: ${version}`);
     if (loc.note) notes.push(loc.note);
-    if (loc.blocker) blockers.push(loc.blocker);
+    if (loc.blocker) {
+      blockers.push(
+        !version && !projects.length
+          ? `${loc.blocker} (no Unity project with ProjectSettings/ProjectVersion.txt and Assets/ found in the workspace or its subfolders up to depth 2)`
+          : rel && !version
+            ? loc.blocker.replace("ProjectSettings/", `${rel}/ProjectSettings/`)
+            : loc.blocker,
+      );
+    }
     if (!tests.editMode) notes.push("No EditMode test assembly found.");
     if (!tests.playMode) notes.push("No PlayMode test assembly found.");
     notes.push(buildMethod ? `Build via -executeMethod ${buildMethod}.` : "No editor build script (BuildPipeline.BuildPlayer) found; build gate = compile check.");
-    if (existsSync(join(workspace, "Temp", "UnityLockfile"))) notes.push("Temp/UnityLockfile exists: the project may be open in another editor instance.");
+    if (existsSync(join(dir, "Temp", "UnityLockfile"))) notes.push(`${rel ? `${rel}/` : ""}Temp/UnityLockfile exists: the project may be open in another editor instance.`);
 
     const exe = loc.path ?? "<unity-editor>";
-    const compile = this.cmd(exe, workspace, `-quit -nographics -logFile ${q(p.compileLog)}`);
-    return {
+    const compile = this.cmd(exe, dir, `-quit -nographics -logFile ${q(p.compileLog)}`);
+    const caps: ProjectCapabilities = {
       adapter: this.id,
       languages: ["csharp"],
       frameworks: ["unity"],
       commands: {
         install: null,
-        build: buildMethod ? this.cmd(exe, workspace, `-quit -nographics -executeMethod ${buildMethod} -logFile ${q(p.buildLog)}`) : compile,
+        build: buildMethod ? this.cmd(exe, dir, `-quit -nographics -executeMethod ${buildMethod} -logFile ${q(p.buildLog)}`) : compile,
         typecheck: compile,
-        test: tests.editMode ? this.cmd(exe, workspace, `-nographics -runTests -testPlatform EditMode -testResults ${q(p.editResults)} -logFile ${q(p.editLog)}`) : null,
-        e2e: tests.playMode ? this.cmd(exe, workspace, `-runTests -testPlatform PlayMode -testResults ${q(p.playResults)} -logFile ${q(p.playLog)}`) : null,
+        test: tests.editMode ? this.cmd(exe, dir, `-nographics -runTests -testPlatform EditMode -testResults ${q(p.editResults)} -logFile ${q(p.editLog)}`) : null,
+        e2e: tests.playMode ? this.cmd(exe, dir, `-runTests -testPlatform PlayMode -testResults ${q(p.playResults)} -logFile ${q(p.playLog)}`) : null,
         lint: null,
         preview: null,
         previewUrl: null,
@@ -322,6 +448,7 @@ export class UnityAdapter extends CommandAdapter {
       notes,
       blockers,
     };
+    return { caps, dir, editorPath: loc.path, scripted: Boolean(buildMethod) };
   }
 
   /** Context with a Unity-specific sandbox (extra writable editor dirs + artifacts dir); ctx is not mutated. */
@@ -337,11 +464,10 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   /** Runs a Unity batch-mode command and classifies the result from exit code + log. */
-  private async runUnity(ctx: AdapterContext, command: string, label: string, logFile: string, timeoutMs = 60 * 60_000): Promise<CommandResult & { log: string }> {
+  private async runUnity(ctx: AdapterContext, editorPath: string | null, command: string, label: string, logFile: string, timeoutMs = unityTimeout(ctx, "compile")): Promise<CommandResult & { log: string }> {
     mkdirSync(ctx.artifactsDir, { recursive: true });
     rmSync(logFile, { force: true });
-    const loc = this.editor(ctx.workspace);
-    const r = await runStep(this.unityContext(ctx, loc.path), command, label, timeoutMs);
+    const r = await runStep(this.unityContext(ctx, editorPath), command, label, timeoutMs);
     const log = readText(logFile) || r.outcome?.output || "";
     if (r.status === "blocked") return { ...r, log };
     const a = analyzeUnityLog(log);
@@ -355,22 +481,24 @@ export class UnityAdapter extends CommandAdapter {
     return { ...r, log };
   }
 
-  private async preflight(ctx: AdapterContext): Promise<{ caps: ProjectCapabilities; blocked: CommandResult | null }> {
-    const caps = await this.discoverCapabilities(ctx.workspace, ctx);
-    return { caps, blocked: caps.blockers.length ? { status: "blocked", summary: caps.blockers.join("; ") } : null };
+  private preflight(ctx: AdapterContext): ReturnType<UnityAdapter["inspect"]> & { blocked: CommandResult | null } {
+    const info = this.inspect(ctx.workspace, ctx);
+    return { ...info, blocked: info.caps.blockers.length ? { status: "blocked", summary: info.caps.blockers.join("; ") } : null };
   }
 
-  private async unityTests(ctx: AdapterContext, platform: "EditMode" | "PlayMode", command: string | null | undefined, override: string | null | undefined): Promise<TestReport> {
+  private async unityTests(ctx: AdapterContext, platform: "EditMode" | "PlayMode"): Promise<TestReport> {
     const label = `${platform} tests`;
-    if (override) return classifyUnityEnvironment(await runTests(this.unityContext(ctx, null), override, label), label);
-    const { blocked } = await this.preflight(ctx);
+    const override = platform === "EditMode" ? ctx.overrides?.test : ctx.overrides?.e2e;
+    if (override) return classifyUnityEnvironment(await runTests(this.unityContext(ctx, null), override, label, unityTimeout(ctx, "tests")), label);
+    const { caps, dir, editorPath, blocked } = this.preflight(ctx);
+    const command = platform === "EditMode" ? caps.commands.test : caps.commands.e2e;
     if (!command) return { status: "not_executed", summary: `no ${platform} test assembly found in this Unity project` };
     if (blocked) return blocked;
-    const p = this.paths(ctx.workspace, ctx.artifactsDir);
+    const p = this.paths(dir, ctx.artifactsDir);
     const results = platform === "EditMode" ? p.editResults : p.playResults;
     const logFile = platform === "EditMode" ? p.editLog : p.playLog;
     rmSync(results, { force: true });
-    const r = await this.runUnity(ctx, command, label, logFile, 90 * 60_000);
+    const r = await this.runUnity(ctx, editorPath, command, label, logFile, unityTimeout(ctx, "tests"));
     if (r.status === "blocked") return r;
     const xml = readText(results);
     if (!xml) {
@@ -393,35 +521,32 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async typecheck(ctx: AdapterContext): Promise<ValidationReport> {
-    if (ctx.overrides?.typecheck) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.typecheck, "compile check"), "compile check");
-    const { caps, blocked } = await this.preflight(ctx);
+    if (ctx.overrides?.typecheck) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.typecheck, "compile check", unityTimeout(ctx, "compile")), "compile check");
+    const { caps, dir, editorPath, blocked } = this.preflight(ctx);
     if (blocked) return blocked;
-    const r = await this.runUnity(ctx, caps.commands.typecheck!, "compile check", this.paths(ctx.workspace, ctx.artifactsDir).compileLog);
+    const r = await this.runUnity(ctx, editorPath, caps.commands.typecheck!, "compile check", this.paths(dir, ctx.artifactsDir).compileLog);
     const { log: _log, ...rest } = r;
     return rest;
   }
 
   async build(ctx: AdapterContext): Promise<CommandResult> {
-    if (ctx.overrides?.build) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.build, "build"), "build");
-    const { caps, blocked } = await this.preflight(ctx);
+    if (ctx.overrides?.build) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.build, "build", unityTimeout(ctx, "build")), "build");
+    const { caps, dir, editorPath, scripted, blocked } = this.preflight(ctx);
     if (blocked) return blocked;
-    const p = this.paths(ctx.workspace, ctx.artifactsDir);
-    const scripted = Boolean(findUnityBuildMethod(ctx.workspace));
-    const r = await this.runUnity(ctx, caps.commands.build!, scripted ? "build" : "build (compile check)", scripted ? p.buildLog : p.compileLog);
+    const p = this.paths(dir, ctx.artifactsDir);
+    const r = await this.runUnity(ctx, editorPath, caps.commands.build!, scripted ? "build" : "build (compile check)", scripted ? p.buildLog : p.compileLog, unityTimeout(ctx, "build"));
     const { log: _log, ...rest } = r;
     if (!scripted && rest.status === "passed") rest.summary += " (no editor build script; player build not executed)";
     return rest;
   }
 
   async test(ctx: AdapterContext): Promise<TestReport> {
-    const caps = await this.discoverCapabilities(ctx.workspace, ctx);
-    const { log: _l, ...r } = (await this.unityTests(ctx, "EditMode", caps.commands.test, ctx.overrides?.test)) as TestReport & { log?: string };
+    const { log: _l, ...r } = (await this.unityTests(ctx, "EditMode")) as TestReport & { log?: string };
     return r;
   }
 
   async e2e(ctx: AdapterContext): Promise<TestReport> {
-    const caps = await this.discoverCapabilities(ctx.workspace, ctx);
-    const { log: _l, ...r } = (await this.unityTests(ctx, "PlayMode", caps.commands.e2e, ctx.overrides?.e2e)) as TestReport & { log?: string };
+    const { log: _l, ...r } = (await this.unityTests(ctx, "PlayMode")) as TestReport & { log?: string };
     return r;
   }
 
@@ -436,11 +561,15 @@ export class UnityAdapter extends CommandAdapter {
 
   async collectArtifacts(ctx: AdapterContext): Promise<ProjectArtifact[]> {
     const out: ProjectArtifact[] = [];
-    const p = this.paths(ctx.workspace, ctx.artifactsDir);
+    const dir = projectDir(ctx.workspace);
+    const p = this.paths(dir, ctx.artifactsDir);
     for (const f of [p.editResults, p.playResults]) if (existsSync(f)) out.push({ kind: "report", name: f.split(/[\\/]/).pop()!, workerPath: f, uploaded: false, mimeType: "application/xml" });
     for (const f of [p.editLog, p.playLog, p.compileLog, p.buildLog]) if (existsSync(f)) out.push({ kind: "log", name: f.split(/[\\/]/).pop()!, workerPath: f, uploaded: false, mimeType: "text/plain" });
-    const builds = join(ctx.workspace, "Builds");
-    if (existsSync(builds) && statSync(builds).isDirectory()) out.push({ kind: "build", name: "Builds", workerPath: builds, uploaded: false });
+    for (const base of new Set([dir, ctx.workspace])) {
+      const builds = join(base, "Builds");
+      const name = relative(ctx.workspace, builds);
+      if (existsSync(builds) && statSync(builds).isDirectory()) out.push({ kind: "build", name, workerPath: builds, uploaded: false });
+    }
     return out;
   }
 

@@ -165,10 +165,13 @@ export function fileExists(...parts: string[]): boolean {
   return existsSync(join(...parts));
 }
 
+/** Dependency, cache and build-output directories that project scans skip (exact names). */
+export const IGNORED_DIRS: ReadonlySet<string> = new Set(["node_modules", ".git", "dist", "build", "Library", "Temp", "obj", "bin", ".venv", "venv", "__pycache__", "Intermediate", "Saved", "DerivedDataCache", ".expo", "ios", "android"]);
+
 /** Finds files by predicate (bounded depth, skips heavy directories). */
 export function findFiles(root: string, pred: (rel: string) => boolean, maxDepth = 4, limit = 200): string[] {
   const out: string[] = [];
-  const skip = new Set(["node_modules", ".git", "dist", "build", "Library", "Temp", "obj", "bin", ".venv", "venv", "__pycache__", "Intermediate", "Saved", "DerivedDataCache", ".expo", "ios", "android"]);
+  const skip = IGNORED_DIRS;
   const walk = (dir: string, depth: number) => {
     if (depth > maxDepth || out.length >= limit) return;
     let entries: string[] = [];
@@ -258,9 +261,10 @@ export function parseTestCounts(output: string): { total?: number; passed?: numb
   return {};
 }
 
-export async function runTests(ctx: AdapterContext, command: string | null | undefined, label = "tests"): Promise<TestReport> {
+/** Runs a test command; timeoutMs (optional) is passed to runStep and wins over ctx.timeoutMs. */
+export async function runTests(ctx: AdapterContext, command: string | null | undefined, label = "tests", timeoutMs?: number): Promise<TestReport> {
   if (!command) return { status: "not_executed", summary: "no automated tests are defined for this project" };
-  const r = await runStep(ctx, command, label);
+  const r = await runStep(ctx, command, label, timeoutMs);
   const counts = r.outcome ? parseTestCounts(r.outcome.output) : {};
   if (r.status === "passed" && counts.total === 0) {
     return { ...r, ...counts, status: "not_executed", summary: `${label}: the runner found 0 tests` };

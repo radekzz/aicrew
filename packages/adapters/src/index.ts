@@ -6,7 +6,7 @@ import { ReactNativeAdapter } from "@aicrew/adapter-react-native";
 import { PythonAdapter } from "@aicrew/adapter-python";
 import { DotnetAdapter } from "@aicrew/adapter-dotnet";
 import { UnityAdapter } from "@aicrew/adapter-unity";
-export { classifyUnityEnvironment, isSharedCompilerServerFailure } from "@aicrew/adapter-unity";
+export { classifyUnityEnvironment, findUnityProjects, hasOtherEcosystemMarker, isSharedCompilerServerFailure, shellQuote, UNITY_TIMEOUTS, unityProjectRoot, unityProjectVersion, unityTimeout } from "@aicrew/adapter-unity";
 import { UnrealAdapter } from "@aicrew/adapter-unreal";
 import { BlenderAdapter } from "@aicrew/adapter-blender";
 

@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure } from "@aicrew/adapters";
-import { parseTestCounts, type AdapterContext, type AdapterRegistry, type ProjectAdapter } from "@aicrew/project-sdk";
+import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure, shellQuote, UNITY_TIMEOUTS, unityProjectRoot, unityProjectVersion, unityTimeout } from "@aicrew/adapters";
+import { parseTestCounts, runTests, type AdapterContext, type AdapterRegistry, type ProjectAdapter } from "@aicrew/project-sdk";
 
 const roots: string[] = [];
 
@@ -215,6 +215,122 @@ describe("unity adapter", () => {
     expect((await a.test(ctxFor(ws))).status).toBe("not_executed");
     expect((await a.e2e!(ctxFor(ws))).status).toBe("not_executed");
   });
+});
+
+describe("unity adapter in a repository subfolder", () => {
+  const sub = (dir: string, version = "1.2.3f1") => ({
+    [`${dir}/ProjectSettings/ProjectVersion.txt`]: `m_EditorVersion: ${version}\n`,
+    [`${dir}/Assets/Scripts/Player.cs`]: "public class Player {}\n",
+  });
+
+  it("finds the Unity project in a subfolder, reads its version and points -projectPath at it", async () => {
+    const ws = fixture({
+      ...sub("unity-game"),
+      "unity-game/Assets/Tests/Editor/EditTests.asmdef": JSON.stringify({ name: "EditTests", references: ["UnityEngine.TestRunner"], includePlatforms: ["Editor"] }),
+      "unity-game/Assets/Editor/BuildScript.cs": "using UnityEditor;\npublic static class BuildScript {\n  public static void Build() {\n    BuildPipeline.BuildPlayer(new BuildPlayerOptions());\n  }\n}\n",
+      "unity-game/tools/build.sh": "#!/bin/sh\n",
+      "docs/README.md": "# docs\n",
+      // Cached or vendored copies are never picked.
+      ...sub("node_modules/pkg", "9.9.9f1"),
+      ...sub(".cache/copy", "9.9.9f1"),
+    });
+    const dir = join(ws, "unity-game");
+    expect(unityProjectRoot(ws)).toBe(dir);
+    expect(unityProjectVersion(ws)).toBe("1.2.3f1");
+    const a = get("unity");
+    expect(await a.detect(ws)).toBe(true);
+    expect((await reg.resolve(ws)).id).toBe("unity");
+    const caps = await a.discoverCapabilities(ws, { artifactsDir: join(ws, ".artifacts") });
+    expect(caps.commands.typecheck).toContain(`-projectPath ${shellQuote(dir)}`);
+    expect(caps.commands.build).toContain("-executeMethod BuildScript.Build");
+    expect(caps.commands.build).toContain(`-projectPath ${shellQuote(dir)}`);
+    expect(caps.commands.test).toContain(`-projectPath ${shellQuote(dir)}`);
+    expect(caps.notes.join(" ")).toMatch(/subfolder unity-game\//);
+    expect(caps.notes.join(" ")).toContain("Project editor version: 1.2.3f1");
+    expect(caps.blockers.join(" ")).toMatch(/Unity 1\.2\.3f1 is not installed/);
+    expect(caps.blockers.join(" ")).not.toMatch(/has no m_EditorVersion/);
+  });
+
+  it("does not claim a repository of another ecosystem that only contains a Unity sample", async () => {
+    const ws = fixture({ "package.json": JSON.stringify({ name: "lib", scripts: { test: "vitest run" } }), "src/index.ts": "export {};\n", ...sub("samples/unity-sample") });
+    expect(unityProjectRoot(ws)).toBe(join(ws, "samples", "unity-sample"));
+    expect(await get("unity").detect(ws)).toBe(false);
+    expect((await reg.resolve(ws)).id).toBe("nodejs");
+    // Explicitly on the unity adapter, the nested project is still used.
+    const caps = await (await reg.resolve(ws, "unity")).discoverCapabilities(ws);
+    expect(caps.commands.typecheck).toContain(`-projectPath ${shellQuote(join(ws, "samples", "unity-sample"))}`);
+    for (const marker of ["pyproject.toml", "requirements.txt", "App.sln", "Tool.csproj", "Game.uproject", "go.mod", "Cargo.toml", "pubspec.yaml"]) {
+      expect(await get("unity").detect(fixture({ [marker]: "", ...sub("samples/unity-sample") }))).toBe(false);
+    }
+  });
+
+  it("claims a repository whose only project is a nested Unity project", async () => {
+    const ws = fixture({ ...sub("unity-game"), "docs/design.md": "# design\n", "tools/build.sh": "#!/bin/sh\n", "README.md": "# game\n" });
+    expect(await get("unity").detect(ws)).toBe(true);
+    expect((await reg.resolve(ws)).id).toBe("unity");
+  });
+
+  it("skips dependency and build folders case-insensitively", () => {
+    const ws = fixture({ ...sub("Build/copy"), ...sub("dist/copy"), ...sub("Pods/copy"), ...sub("Intermediate/copy"), ...sub("Logs/copy") });
+    expect(unityProjectRoot(ws)).toBeNull();
+  });
+
+  it("quotes paths so shell metacharacters stay literal", async () => {
+    expect(shellQuote("/a/b c", "darwin")).toBe("'/a/b c'");
+    expect(shellQuote("/a/it's", "linux")).toBe("'/a/it'\\''s'");
+    expect(shellQuote("C:\\Unity Projects\\Game", "win32")).toBe('"C:\\Unity Projects\\Game"');
+    const ws = fixture(sub("my $HOME `id` game"));
+    const dir = join(ws, "my $HOME `id` game");
+    const caps = await get("unity").discoverCapabilities(ws);
+    expect(caps.commands.typecheck).toContain(`-projectPath ${shellQuote(dir)}`);
+    if (process.platform !== "win32") {
+      // The shell must hand the folder name over unchanged.
+      const { execFileSync } = await import("node:child_process");
+      expect(execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(dir)}`], { encoding: "utf8" })).toBe(dir);
+    }
+  });
+
+  it("picks one project deterministically when several exist", async () => {
+    const ws = fixture({ ...sub("b-game", "2.0.0f1"), ...sub("projects/a-game", "3.0.0f1"), ...sub("a-game", "1.0.0f1") });
+    expect(unityProjectRoot(ws)).toBe(join(ws, "a-game"));
+    const caps = await get("unity").discoverCapabilities(ws);
+    expect(caps.notes.join(" ")).toMatch(/Several Unity projects found \(a-game, b-game, projects[\\/]a-game\); using a-game/);
+  });
+
+  it("keeps a root project at the root and does not search deeper than two levels", async () => {
+    const root = fixture({ ...sub("."), ...sub("nested") });
+    expect(unityProjectRoot(root)).toBe(root);
+    const caps = await get("unity").discoverCapabilities(root);
+    expect(caps.commands.typecheck).toContain(`-projectPath ${shellQuote(root)}`);
+    expect(caps.notes.join(" ")).not.toMatch(/subfolder/);
+    const deep = fixture(sub("a/b/c"));
+    expect(unityProjectRoot(deep)).toBeNull();
+    expect(await get("unity").detect(deep)).toBe(false);
+  });
+
+  it("gives command overrides Unity-scale timeouts and runs them from the repository root", async () => {
+    expect(unityTimeout({}, "build")).toBe(60 * 60_000);
+    expect(unityTimeout({}, "compile")).toBe(UNITY_TIMEOUTS.compile);
+    expect(unityTimeout({}, "tests")).toBe(90 * 60_000);
+    expect(unityTimeout({ timeoutMs: 1000 }, "tests")).toBe(90 * 60_000);
+    expect(unityTimeout({ timeoutMs: 3 * 60 * 60_000 }, "build")).toBe(3 * 60 * 60_000);
+
+    const ws = fixture({ ...sub("unity-game"), "tools/ok.txt": "ok\n" });
+    const wait = `node -e "setTimeout(()=>{}, 1500)"`;
+    // A short generic ctx timeout must not abort Unity overrides (it did: "build failed (exit 128, timed out)").
+    const ctx = ctxFor(ws, { timeoutMs: 300, overrides: { install: null, build: `${wait} && cat tools/ok.txt`, typecheck: wait, test: wait, e2e: null, lint: null, preview: null, previewUrl: null } });
+    const a = get("unity");
+    const build = await a.build(ctx);
+    expect(build.status).toBe("passed");
+    expect(build.outcome?.timedOut).toBe(false);
+    expect((await a.typecheck!(ctx)).status).toBe("passed");
+    const test = await a.test(ctx);
+    expect(test.outcome?.timedOut).toBe(false);
+    // runTests honours an explicit timeout (and stays compatible without one).
+    const short = await runTests(ctxFor(ws), wait, "tests", 300);
+    expect(short.status).toBe("failed");
+    expect(short.outcome?.timedOut).toBe(true);
+  }, 20_000);
 });
 
 describe("unreal adapter", () => {
