@@ -2,7 +2,7 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { ensureConfigFile, findRepoRoot, loadConfig, studioHome, type StudioConfig } from "@aicrew/shared";
 import { Store } from "@aicrew/persistence";
 import { sandboxSupport } from "@aicrew/security";
@@ -249,10 +249,12 @@ async function project(): Promise<void> {
   if (sub === "create") {
     const assignment = arg("assignment") ?? (arg("file") ? readFileSync(arg("file")!, "utf8") : undefined);
     if (!assignment) throw new Error("--assignment or --file required");
+    // A relative --path is relative to the current folder (the server accepts absolute or ~/ paths only).
+    const localPath = arg("path");
     const p = (await api("/api/projects", {
       name: arg("name") ?? assignment.slice(0, 60),
       assignment,
-      localPath: arg("path"),
+      localPath: localPath && !localPath.startsWith("~") ? resolve(localPath) : localPath,
       directory: arg("dir"),
       repositoryUrl: arg("repo"),
       workflow: arg("workflow"),

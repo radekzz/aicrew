@@ -30,6 +30,7 @@ const freePort = () =>
   });
 
 let home: string;
+let projectsRoot: string;
 let cfg: StudioConfig;
 let cp: ControlPlane;
 let worker: WorkerRuntime;
@@ -70,7 +71,9 @@ beforeAll(async () => {
   cfg = loadConfig({ home, repoRoot });
   cfg.plugins = [join(repoRoot, "tests/fixtures/fake-a.ts"), join(repoRoot, "tests/fixtures/fake-b.ts")];
   cfg.maxConcurrentAgents = 2;
-  cfg.projectsDir = join(home, "projects"); // never the real ~/aicrew-projects
+  // Never the real ~/aicrew-projects, and outside the studio home (projects never live in studio folders).
+  projectsRoot = mkdtempSync(join(tmpdir(), "aicrew-e2e-projects-"));
+  cfg.projectsDir = projectsRoot;
   cp = await startControlPlane(cfg, { ...quiet, tickMs: 500, dashboardDir: join(home, "no-dashboard") });
   worker = new WorkerRuntime({ ...cfg, workerId: "test-worker" }, (await import("pino")).default({ level: "silent" }));
   await worker.start();
@@ -81,6 +84,7 @@ afterAll(async () => {
   await worker?.stop();
   await cp?.close();
   rmSync(home, { recursive: true, force: true });
+  if (projectsRoot) rmSync(projectsRoot, { recursive: true, force: true });
 });
 
 describe("autonomous workflow (scripted provider)", () => {

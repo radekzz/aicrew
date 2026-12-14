@@ -39,5 +39,11 @@ Updated after every significant milestone. Dates are local (CET).
 ### Real autonomous runs
 - Scenario A started with real providers (Claude Code + Codex). Results: docs/acceptance-report.md.
 
+### Studio folder isolation
+- Every project and all studio runtime data live outside the AICrew Studio installation folder (its own git repository). The installation root is located from the code itself (`studioInstallRoot()`: `pnpm-workspace.yaml` + package `aicrew-studio`, never through `node_modules`) and reserved together with `$STUDIO_HOME`, workspaces, data and artifacts (`studioReservedDirs()`).
+- Rejected with HTTP 400: a new project folder or imported folder (`localPath`, normalised like `directory`) that is inside or contains a reserved folder, and a projects root inside a reserved folder (a projects root may contain the studio folder; `<root>/<slug>` names that would overlap it are skipped). Paths are compared with symlinks resolved (`realpathSync.native`) and case-folded on macOS/Windows, also for folders that do not exist yet (one helper shared with the sandbox, `canonicalPath`/`foldPathCase`).
+- Control plane and workers refuse to start when home, workspaces, data or artifacts folder is inside or contains the installation folder, or the projects folder is inside a reserved folder; a worker fails a bootstrap (`environment_failure`) whose project folder overlaps its own studio folders; existing projects inside the installation folder are reported as a warning at startup.
+- Evidence: `tests/integration/projects-dir.test.ts` ("studio installation folder is reserved"), `pnpm typecheck` exit 0, `pnpm test` green.
+
 ## Remaining / next
 See KNOWN_ISSUES.md for unverified and blocked items.

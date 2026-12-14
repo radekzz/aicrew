@@ -1,8 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
 import { hostname, totalmem } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { z } from "zod";
-import { expandHome, newToken } from "./util.ts";
+import { expandHome, isInsidePathReal, newToken, pathsOverlap } from "./util.ts";
 
 export const StudioConfigFile = z.object({
   adminToken: z.string().min(16),
@@ -48,6 +48,8 @@ export interface StudioConfig extends StudioConfigFile {
   projectsDirExplicit: boolean;
   maxConcurrentAgents: number;
   repoRoot: string;
+  /** The AICrew Studio installation folder (its own git repository). Projects and studio data never live inside it. */
+  installRoot: string;
 }
 
 export function studioHome(): string {
@@ -110,7 +112,7 @@ function defaultConcurrency(): number {
   return 4;
 }
 
-export function loadConfig(opts: { home?: string; repoRoot?: string; allowMissing?: boolean } = {}): StudioConfig {
+export function loadConfig(opts: { home?: string; repoRoot?: string; installRoot?: string; allowMissing?: boolean } = {}): StudioConfig {
   const home = opts.home ?? studioHome();
   const path = configPath(home);
   let file: StudioConfigFile;
@@ -148,6 +150,7 @@ export function loadConfig(opts: { home?: string; repoRoot?: string; allowMissin
     projectsDirExplicit: Boolean(env.STUDIO_PROJECTS_DIR ?? file.projectsDir),
     maxConcurrentAgents: Number(env.STUDIO_MAX_CONCURRENT ?? file.maxConcurrentAgents ?? defaultConcurrency()),
     repoRoot: opts.repoRoot ?? findRepoRoot(),
+    installRoot: resolve(opts.installRoot ?? studioInstallRoot()),
     ollama: { ...file.ollama, host: env.OLLAMA_HOST ?? file.ollama.host },
   };
 }
@@ -162,4 +165,69 @@ export function findRepoRoot(start = import.meta.dirname): string {
     dir = parent;
   }
   return process.cwd();
+}
+
+/** Root package name of the studio repository (package.json "name"). */
+export const STUDIO_PACKAGE_NAME = "aicrew-studio";
+
+function isStudioRoot(dir: string): boolean {
+  if (!existsSync(join(dir, "pnpm-workspace.yaml"))) return false;
+  try {
+    return (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { name?: unknown }).name === STUDIO_PACKAGE_NAME;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The studio installation folder: the nearest ancestor of `start` (default: this module) that holds
+ * pnpm-workspace.yaml and a package.json named "aicrew-studio" (independent of the working directory and
+ * of STUDIO_* settings). The walk never passes through node_modules and never settles on an unrelated
+ * ancestor: when no marked folder is found, it throws.
+ */
+export function studioInstallRoot(start = import.meta.dirname): string {
+  let dir = resolve(start);
+  for (;;) {
+    if (isStudioRoot(dir)) return dir;
+    const parent = resolve(dir, "..");
+    if (parent === dir || basename(parent) === "node_modules" || basename(dir) === "node_modules") break;
+    dir = parent;
+  }
+  const fallback = resolve(import.meta.dirname, "../../.."); // packages/shared/src -> installation root
+  if (resolve(start) === resolve(import.meta.dirname) && isStudioRoot(fallback)) return fallback;
+  throw new Error(`Cannot locate the AICrew Studio installation folder from ${start} (no pnpm-workspace.yaml with package "${STUDIO_PACKAGE_NAME}").`);
+}
+
+/** Folders no project may be inside of or contain: the installation itself and the studio's runtime data. */
+export function studioReservedDirs(cfg: Pick<StudioConfig, "installRoot" | "home" | "workspacesDir" | "dataDir" | "artifactsDir">): string[] {
+  return [cfg.installRoot, cfg.home, cfg.workspacesDir, cfg.dataDir, cfg.artifactsDir].filter(Boolean).map((d) => resolve(d));
+}
+
+/**
+ * Misplaced studio folders. Home, workspaces, data and artifacts must neither be inside the installation
+ * folder nor contain it. The projects root must not be inside the installation folder or any studio data
+ * folder; it MAY contain them (e.g. ~/work holding both the studio clone and the projects), because each
+ * project folder in it is checked on its own.
+ */
+export function misplacedStudioDirs(cfg: Pick<StudioConfig, "installRoot" | "home" | "workspacesDir" | "dataDir" | "artifactsDir" | "projectsDir">): string[] {
+  const dirs: Array<[string, string]> = [
+    ["STUDIO_HOME (home)", cfg.home],
+    ["workspacesDir", cfg.workspacesDir],
+    ["dataDir", cfg.dataDir],
+    ["artifactsDir", cfg.artifactsDir],
+  ];
+  const bad = dirs.filter(([, d]) => d && pathsOverlap(d, cfg.installRoot)).map(([name, d]) => `${name} = ${resolve(d)} (overlaps the installation folder)`);
+  const r = cfg.projectsDir ? studioReservedDirs(cfg).find((d) => isInsidePathReal(cfg.projectsDir, d)) : undefined;
+  if (r) bad.push(`projectsDir = ${resolve(cfg.projectsDir)} (inside the studio folder ${r})`);
+  return bad;
+}
+
+/** Refuses a configuration that would put studio data or projects inside the studio installation folder. */
+export function assertStudioDirsOutsideInstall(cfg: Parameters<typeof misplacedStudioDirs>[0]): void {
+  const bad = misplacedStudioDirs(cfg);
+  if (!bad.length) return;
+  throw new Error(
+    `Refusing to start: studio data and projects must live outside the AICrew Studio installation folder ${resolve(cfg.installRoot)} ` +
+      `(studio data neither inside it nor containing it; the projects folder not inside it or the studio data), but ${bad.join(", ")}. Point STUDIO_HOME, STUDIO_WORKSPACES_DIR, STUDIO_PROJECTS_DIR (or config.json) to a folder outside it.`,
+  );
 }

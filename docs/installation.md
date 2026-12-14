@@ -97,6 +97,8 @@ A project's workspace lives on one worker (its *home worker*). To let several ma
 | `plugins` | `[]` | extra provider/adapter modules |
 | `LOG_LEVEL` | `info` | pino log level; `LOG_REQUESTS=1` logs every HTTP request |
 
+**Projects and studio data always live outside the studio folder.** The AICrew Studio installation folder (this git repository) is reserved: the control plane and every worker refuse to start when `STUDIO_HOME`, the workspaces, data or artifacts folder is inside it or contains it. The projects root must not be inside the installation folder or a studio data folder, but it may contain them (for example `~/work` as the projects root with the studio cloned at `~/work/aicrew`). Each project folder (new, imported as an absolute or `~/` path, or `<projects root>/<name>`) must be neither inside nor contain the installation folder or a studio data folder: such a folder is rejected, and a default name that would collide with the studio folder is skipped (`aicrew-2` instead of `aicrew`). A worker re-checks the project folder against its own studio folders before it prepares the repository. Nothing you build can end up in the studio repository.
+
 ## Development
 
 ```bash

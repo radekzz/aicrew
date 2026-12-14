@@ -5,7 +5,7 @@ import pino from "pino";
 import { createProviderRegistry } from "@aicrew/providers";
 import { createAdapterRegistry } from "@aicrew/adapters";
 import { executeTask } from "@aicrew/agent-runtime";
-import { loadConfig, loadMcpServers, redact, registerSecretValues, sleep, type ArtifactRef, type LeasedTask, type ProviderStatus, type StudioConfig } from "@aicrew/shared";
+import { assertStudioDirsOutsideInstall, loadConfig, studioReservedDirs, loadMcpServers, redact, registerSecretValues, sleep, type ArtifactRef, type LeasedTask, type ProviderStatus, type StudioConfig } from "@aicrew/shared";
 import type { ProviderRegistry } from "@aicrew/provider-sdk";
 import type { AdapterRegistry } from "@aicrew/project-sdk";
 import { detectCapabilities, sampleResources } from "./detect.ts";
@@ -40,6 +40,7 @@ export class WorkerRuntime {
   private registered = false;
 
   constructor(cfg: StudioConfig, logger?: pino.Logger) {
+    assertStudioDirsOutsideInstall(cfg); // workspaces never inside the studio installation folder
     this.cfg = cfg;
     this.log = logger ?? pino({ name: `worker:${cfg.workerId}`, level: process.env.LOG_LEVEL ?? "info" });
     this.pendingDir = join(cfg.workspacesDir, ".pending-completions");
@@ -235,6 +236,7 @@ export class WorkerRuntime {
       adapters: this.adapters,
       workspacesDir: this.cfg.workspacesDir,
       projectsDir: this.cfg.projectsDir,
+      reservedDirs: studioReservedDirs(this.cfg),
       mcpServers: () => loadMcpServers(this.cfg.home),
       artifactsDir: join(this.cfg.workspacesDir, ".artifacts"),
       workerCapabilities: this.caps(),

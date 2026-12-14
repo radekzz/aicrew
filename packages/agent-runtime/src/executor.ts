@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
+  isInsidePathReal,
   isStudioVerifiedAdapter,
+  pathsOverlap,
   isValidModelId,
   truncateMiddle,
   type ArtifactRef,
@@ -42,6 +44,8 @@ export interface ExecutorDeps {
   workspacesDir: string;
   /** MCP registry of this worker (read per task, so connect/disconnect applies without restart). */
   mcpServers?: () => McpServer[];
+  /** This worker's studio folders (installation, home, workspaces, data, artifacts): a project folder never overlaps them. */
+  reservedDirs?: string[];
   /** This worker's projects root (hidden from agents together with the lease's protectedPaths). */
   projectsDir?: string;
   artifactsDir: string;
@@ -166,6 +170,15 @@ function adapterCtx(lease: LeasedTask, deps: ExecutorDeps, workspace: string, co
 // ---------------------------------------------------------------------------
 
 async function bootstrap(lease: LeasedTask, deps: ExecutorDeps): Promise<Completion> {
+  // Distributed mode: the control plane checked the folder against its own studio folders; this worker
+  // checks it against its own (installation folder, home, workspaces), which may differ.
+  // (The legacy layout keeps the repository in this worker's own workspace folder for the project: allowed.)
+  const ownWorkspace = join(deps.workspacesDir, lease.project.id);
+  for (const path of [lease.project.sourcePath, lease.project.repoPath]) {
+    if (!path || !isAbsolute(path) || isInsidePathReal(path, ownWorkspace)) continue;
+    const r = (deps.reservedDirs ?? []).find((d) => pathsOverlap(path, d));
+    if (r) return fail("environment_failure", `Refusing to use project folder ${path} on worker: it is inside or contains the studio folder ${r}. Projects must live outside the AICrew Studio folder and its data; move the project or change the projects folder.`);
+  }
   const projectDir = join(deps.workspacesDir, lease.project.id);
   deps.log("system", `preparing workspace in ${projectDir}`);
   const l = await prepareRepository({

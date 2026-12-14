@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { homedir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { realpathSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 export const now = (): number => Date.now();
 
@@ -34,6 +35,48 @@ export function isInsidePath(a: string, b: string): boolean {
   const ra = resolve(a);
   const rb = resolve(b);
   return ra === rb || ra.startsWith(rb.endsWith(sep) ? rb : rb + sep);
+}
+
+/**
+ * Canonical path as the OS sees it: native realpath (real letter case on macOS/Windows) for the deepest
+ * existing ancestor, with the not-yet-existing rest appended as written.
+ */
+export function canonicalPath(p: string): string {
+  const abs = resolve(p);
+  let head = abs;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync.native(head), ...tail.reverse());
+    } catch {
+      const parent = dirname(head);
+      if (parent === head) return abs;
+      tail.push(basename(head));
+      head = parent;
+    }
+  }
+}
+
+/** macOS (APFS default) and Windows match paths case-insensitively - so must our checks. */
+export const PATHS_CASE_INSENSITIVE = platform() === "darwin" || platform() === "win32";
+
+/** Comparison key of a path: Unicode-normalised, and lower-cased where the file system ignores case. */
+export const foldPathCase = (p: string): string => (PATHS_CASE_INSENSITIVE ? p.normalize("NFD").toLowerCase() : p.normalize("NFD"));
+
+/** Canonical and case-folded: two spellings of the same folder (existing or not) get the same key. */
+const pathKey = (p: string): string => foldPathCase(canonicalPath(p));
+
+/** a and b are the same folder or one lies inside the other (compared as written and canonicalised: symlinks, letter case). */
+export function pathsOverlap(a: string, b: string): boolean {
+  if (isInsidePath(a, b) || isInsidePath(b, a)) return true;
+  const ka = pathKey(a);
+  const kb = pathKey(b);
+  return isInsidePath(ka, kb) || isInsidePath(kb, ka);
+}
+
+/** a is b or lies inside b (compared as written and canonicalised: symlinks, letter case). */
+export function isInsidePathReal(a: string, b: string): boolean {
+  return isInsidePath(a, b) || isInsidePath(pathKey(a), pathKey(b));
 }
 
 /** Files that do not make a folder "used" (Finder/Explorer metadata). */

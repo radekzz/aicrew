@@ -57,6 +57,12 @@ Honest list of what is limited, unverified or blocked. "Unverified" means implem
 - Grants to subfolders of other projects' folders are allowed when the admin types them explicitly (protected roots are "soft" for explicit grants); only the folders themselves are refused.
 - In distributed mode each worker uses the `mcp.json` in its own studio home; the dashboard edits the control plane's copy.
 
+## Studio folder isolation
+
+- Existing projects whose folder is already inside the AICrew Studio installation folder are only reported (warning in the control-plane log at startup); the studio never moves or deletes them. Move such a project out manually. Their next bootstrap on a worker is refused.
+- A projects root may contain the studio installation folder (e.g. `~/work` with the studio at `~/work/aicrew`). That is allowed on purpose: only the projects root itself must not lie inside a studio folder, and a default `<root>/<name>` that would overlap the studio folder is skipped for the next free name.
+- The checks compare paths with symlinks resolved for the part of the path that exists and, on macOS and Windows, case-insensitively (also for the not-yet-existing rest); a folder created later through a new symlink into the studio folder is caught again when the worker bootstraps the project, but not for tasks of an already bootstrapped project.
+
 ## Distributed execution
 
 - Multi-worker operation is verified with several worker processes on one machine (integration tests and a standalone run). A second physical machine was not available, so Scenario H over a real network is **unverified**.

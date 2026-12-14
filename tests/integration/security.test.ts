@@ -313,4 +313,52 @@ describe("projects root isolation (each project in its own folder)", () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  it("a projects root that contains the studio home and workspaces still confines each task to its own worktree", async () => {
+    const { addProtectedRoots, denyReadPaths, workspaceKeepPaths } = await import("@aicrew/security");
+    const { prepareRepository } = await import("@aicrew/git-manager");
+    const { realpathSync } = await import("node:fs");
+    // Under the user's home, not the temp dir: temp dirs are writable for every sandboxed command by design.
+    const base = mkdtempSync(join(homedir(), ".aicrew-proot-contains-"));
+    try {
+      // e.g. ~/work as the projects root holding the studio home and its workspaces as well as the projects.
+      const root = join(base, "work");
+      const home = join(root, "studio-home");
+      const workspaces = join(home, "workspaces");
+      mkdirSync(workspaces, { recursive: true });
+      writeFileSync(join(home, "config.json"), '{"adminToken":"STUDIO-HOME-SECRET"}');
+      const a = await prepareRepository({ projectDir: join(workspaces, "prj_a"), origin: "new", sourcePath: join(root, "sample-a"), projectName: "A" });
+      const b = await prepareRepository({ projectDir: join(workspaces, "prj_b"), origin: "new", sourcePath: join(root, "sample-b"), projectName: "B" });
+      writeFileSync(join(b.repoPath, "secret.env"), "PROJECT-B-SECRET");
+      writeFileSync(join(b.integrationPath, "wip.txt"), "PROJECT-B-WORKTREE");
+      // What the worker protects: its projects root, its workspaces and the lease's other-project folders.
+      addProtectedRoots([root, workspaces, b.repoPath]);
+
+      const keep = workspaceKeepPaths(a.integrationPath);
+      const deny = denyReadPaths(keep);
+      const real = (p: string) => realpathSync(p);
+      const covered = (p: string) => deny.some((d) => p === d || p.startsWith(d + "/"));
+      expect(covered(real(b.repoPath))).toBe(true);
+      expect(covered(real(b.integrationPath))).toBe(true);
+      expect(covered(join(real(home), "config.json"))).toBe(true);
+      expect(covered(real(a.integrationPath))).toBe(false);
+      for (const k of keep) expect(covered(real(k))).toBe(false);
+
+      if (!sandboxSupport().available) return;
+      const policy = { writablePaths: [a.integrationPath], readablePaths: keep.slice(1), allowNetwork: false };
+      const own = await runCommand({ command: "echo ok > own.txt && cat own.txt && git status --porcelain && git log --oneline -1", cwd: a.integrationPath, sandbox: policy });
+      expect(own.sandboxed).toBe(true);
+      expect(own.exitCode).toBe(0);
+      expect(own.output).toContain("ok");
+      for (const target of [join(b.repoPath, "secret.env"), join(b.integrationPath, "wip.txt"), join(home, "config.json")]) {
+        const leak = await runCommand({ command: `cat "${target}"`, cwd: a.integrationPath, sandbox: policy });
+        expect(leak.exitCode).not.toBe(0);
+        expect(leak.output).not.toMatch(/PROJECT-B-SECRET|PROJECT-B-WORKTREE|STUDIO-HOME-SECRET/);
+      }
+      const write = await runCommand({ command: `touch "${join(b.integrationPath, "planted.txt")}"`, cwd: a.integrationPath, sandbox: policy });
+      expect(write.exitCode).not.toBe(0);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

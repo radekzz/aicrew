@@ -1,7 +1,8 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { canonicalPath, foldPathCase } from "@aicrew/shared";
 
 /**
  * OS-level isolation for commands executed by the studio on behalf of agents
@@ -171,29 +172,10 @@ function cacheDirs(): string[] {
   ];
 }
 
-/**
- * Canonical path as the OS sees it: native realpath (real letter case on macOS),
- * and for paths that do not exist yet the deepest existing ancestor + the rest.
- */
-function real(p: string): string {
-  const abs = resolve(p);
-  let head = abs;
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return join(realpathSync.native(head), ...tail.reverse());
-    } catch {
-      const parent = dirname(head);
-      if (parent === head) return abs;
-      tail.push(basename(head));
-      head = parent;
-    }
-  }
-}
-
-/** macOS (APFS default) and Windows match paths case-insensitively - so must our checks. */
-const CASE_INSENSITIVE = platform() === "darwin" || platform() === "win32";
-const fold = (p: string) => (CASE_INSENSITIVE ? p.normalize("NFD").toLowerCase() : p.normalize("NFD"));
+/** Canonical path as the OS sees it (shared with the studio folder checks in @aicrew/shared). */
+const real = canonicalPath;
+/** Case-insensitive on macOS (APFS default) and Windows - like the file system. */
+const fold = foldPathCase;
 
 const sbplString = (p: string) => `"${p.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 

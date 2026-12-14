@@ -6,6 +6,8 @@ import {
   failureFingerprint,
   IGNORABLE_DIR_ENTRIES,
   isInsidePath,
+  isInsidePathReal,
+  pathsOverlap,
   ImplementationReport,
   newId,
   newToken,
@@ -78,7 +80,7 @@ export interface OrchestratorOptions {
   workerOfflineMs?: number;
   /** Root folder for new projects (each gets <root>/<slug>); read on every create so it can change at runtime. */
   projectsDir?: () => string | null;
-  /** Studio-internal folders (home, workspaces) a project folder must never overlap. */
+  /** Studio folders (installation root, home, workspaces, data, artifacts) a project folder must never be inside of or contain. */
   reservedDirs?: string[];
   /** Names of the MCP servers currently connected (enabled) in the studio registry. */
   connectedMcp?: () => string[];
@@ -135,8 +137,14 @@ export class Orchestrator {
       autonomy: { ...((wf.autonomy as object) ?? {}), ...((user.autonomy as object) ?? {}) },
     });
     const id = newId("prj");
-    const origin = input.localPath ? "imported" : input.repositoryUrl ? "cloned" : "new";
+    const origin = input.localPath?.trim() ? "imported" : input.repositoryUrl ? "cloned" : "new";
     const slug = slugify(input.name);
+    // Imported folder: absolute (or ~/...) only, normalised like `directory`, never in a studio folder.
+    const localPath = input.localPath?.trim() ? resolveFolderInput(input.localPath) : undefined;
+    if (localPath) {
+      const r = this.reservedOverlap(localPath);
+      if (r) throw Object.assign(new Error(`localPath must not be inside or contain the studio folder ${r}; projects always live outside the AICrew Studio folder and its data`), { statusCode: 400 });
+    }
     const targetDir = origin === "new" ? this.newProjectDirectory(input.directory, slug || id.slice(4)) : null;
     const project = this.store.createProject({
       id,
@@ -148,7 +156,7 @@ export class Orchestrator {
       phase: "REQUIREMENTS",
       settings,
       repoOrigin: origin,
-      sourcePath: input.localPath ?? targetDir,
+      sourcePath: localPath ?? targetDir,
       repositoryUrl: input.repositoryUrl ?? null,
       repoPath: null,
       homeWorkerId: settings.homeWorkerId ?? null,
@@ -194,6 +202,11 @@ export class Orchestrator {
     return [...out];
   }
 
+  /** The first reserved studio folder `dir` is inside of or contains, if any. */
+  private reservedOverlap(dir: string): string | null {
+    return this.reservedDirs.find((r) => pathsOverlap(dir, r)) ?? null;
+  }
+
   /**
    * Folder for a new project's repository: an explicit absolute `directory`, or <projectsDir>/<slug>
    * (suffixed -2, -3... when taken). Null keeps the legacy layout inside the worker's workspace.
@@ -210,15 +223,20 @@ export class Orchestrator {
     const usable = (dir: string) => !claimed.includes(dir) && (!existsSync(dir) || (statSync(dir).isDirectory() && empty(dir)));
     if (directory?.trim()) {
       const dir = resolveFolderInput(directory);
-      for (const r of this.reservedDirs) if (isInsidePath(dir, r) || isInsidePath(r, dir)) throw bad(`directory must not be inside or contain the studio folder ${r}`);
+      const r = this.reservedOverlap(dir);
+      if (r) throw bad(`directory must not be inside or contain the studio folder ${r}`);
       for (const c of claimed) if (isInsidePath(dir, c) || isInsidePath(c, dir)) throw bad(`directory overlaps the folder of another project (${c})`);
       if (!usable(dir)) throw bad(`directory ${dir} already exists and is not empty; import it as an existing codebase instead`);
       return dir;
     }
     const root = this.projectsDir();
     if (!root) return null;
+    // Same rule as the settings API: the projects root must not lie inside a studio folder; it may contain one.
+    const reserved = this.reservedDirs.find((r) => isInsidePathReal(root, r));
+    if (reserved) throw bad(`the projects folder ${root} must not be inside the studio folder ${reserved}; choose a projects folder outside it`);
     for (let n = 1; n < 1000; n++) {
       const dir = join(root, n === 1 ? slug : `${slug}-${n}`);
+      if (this.reservedOverlap(dir)) continue; // e.g. <root>/<slug> would be (or contain) the studio installation folder
       if (usable(dir)) return dir;
     }
     throw bad(`no free folder for "${slug}" in ${root}`);

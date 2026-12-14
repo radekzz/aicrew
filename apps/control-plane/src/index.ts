@@ -15,7 +15,11 @@ import {
   Heartbeat,
   LogChunk,
   newId,
+  assertStudioDirsOutsideInstall,
   isInsidePath,
+  isInsidePathReal,
+  pathsOverlap,
+  studioReservedDirs,
   loadMcpServers,
   maskMcpServer,
   McpServer,
@@ -65,6 +69,9 @@ const SlotsBody = z.object({ slots: z.number().int().min(0).max(32), waitMs: z.n
  */
 export async function startControlPlane(cfg: StudioConfig, opts: { listen?: boolean; dashboardDir?: string; tickMs?: number; logger?: boolean | object; persistSettings?: boolean; localWorker?: boolean } = {}): Promise<ControlPlane> {
   registerSecretValues([cfg.adminToken, cfg.workerToken]);
+  // Nothing the studio stores or builds may end up inside its own installation folder (its git repository).
+  assertStudioDirsOutsideInstall(cfg);
+  const reservedDirs = studioReservedDirs(cfg);
   mkdirSync(cfg.home, { recursive: true });
   const store = new Store(cfg.dbPath);
   const catalog = new Catalog(cfg.repoRoot, join(cfg.home, "catalog"));
@@ -92,12 +99,18 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     catalog,
     dataDir: cfg.dataDir,
     projectsDir: () => (projectsDirActive ? projectsDir : null),
-    reservedDirs: [cfg.home, cfg.workspacesDir, cfg.dataDir, cfg.artifactsDir],
+    reservedDirs,
     connectedMcp: () => loadMcpServers(cfg.home).filter((m) => m.enabled).map((m) => m.name),
     providerSettings: () => ({ disabled: providerSettings.disabled, order: providerSettings.order, models: providerSettings.models as Record<string, string>, ollamaRoleModels: providerSettings.ollama.roleModels }),
     log: (level, msg, data) => app.log[level]({ data }, msg),
   });
   if (catalog.errors.length) app.log.warn({ errors: catalog.errors }, "catalog load errors");
+  // Projects created before the installation folder was reserved: warn, never move or delete anything.
+  for (const p of store.listProjects()) {
+    if (p.status === "cancelled") continue;
+    const inside = [p.sourcePath, p.repoPath].filter((x): x is string => Boolean(x && isAbsolute(x) && pathsOverlap(x, cfg.installRoot)));
+    if (inside.length) app.log.warn({ projectId: p.id, paths: inside, installRoot: cfg.installRoot }, `project "${p.name}" has its folder inside the AICrew Studio installation folder; move it outside the studio folder`);
+  }
 
   // ---------------------------------------------------------------- auth
   app.addHook("onRequest", async (req, reply) => {
@@ -395,8 +408,9 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     } catch (e) {
       return reply.code(400).send({ error: (e as Error).message });
     }
-    for (const r of [cfg.home, cfg.workspacesDir]) {
-      if (isInsidePath(dir, r) || isInsidePath(r, dir)) return reply.code(400).send({ error: `projectsDir must not be inside or contain the studio folder ${r}` });
+    // The projects root may contain studio folders (each project folder is checked on its own), never lie inside one.
+    for (const r of reservedDirs) {
+      if (isInsidePathReal(dir, r)) return reply.code(400).send({ error: `projectsDir must not be inside the studio folder ${r}` });
     }
     const owner = store.listProjects().find((p) => p.status !== "cancelled" && [p.sourcePath, p.repoPath].some((x) => x && isAbsolute(x) && isInsidePath(dir, x)));
     if (owner) return reply.code(400).send({ error: `projectsDir must not be inside the folder of project "${owner.name}"` });
