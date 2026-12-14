@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { BatteryCharging, Check, Cpu, Loader2, Minus, Plus, Server, X } from "lucide-react";
@@ -56,6 +56,7 @@ function WorkerCard({ w, now, running, projectName }: { w: Worker; now: number; 
   const stale = w.status === "online" && hbAge > 60_000;
   const memUsed = r ? r.memoryTotalMB - r.memoryFreeMB : null;
   const cpu = r?.cpuPercent ?? (r ? Math.min(100, (r.loadAvg1 / Math.max(1, r.cpuCount)) * 100) : null);
+  const lightSlots = w.maxConcurrent > 0 ? (w.lightSlots ?? 0) : 0;
   const diskUsed = r?.diskTotalGB !== undefined && r?.diskFreeGB !== undefined ? r.diskTotalGB - r.diskFreeGB : null;
 
   return (
@@ -102,9 +103,20 @@ function WorkerCard({ w, now, running, projectName }: { w: Worker; now: number; 
             <span className="text-muted">Concurrency</span>
             <LimitEditor w={w} />
           </div>
-          <div className="mb-3 flex gap-1" aria-label={`${running.length} of ${w.maxConcurrent} slots used`}>
-            {Array.from({ length: Math.max(w.maxConcurrent, running.length) }, (_, i) => (
-              <span key={i} className={cn("h-2 flex-1 rounded-sm", i < running.length ? "bg-sky-400" : "bg-surface-3")} />
+          <div className="mb-1.5 flex items-center justify-end text-[11px]">
+            <LightSlotsEditor w={w} />
+          </div>
+          <div className="mb-3 flex gap-1" aria-label={`${running.length} of ${w.maxConcurrent} slots used (+${lightSlots} light)`}>
+            {Array.from({ length: Math.max(w.maxConcurrent + lightSlots, running.length) }, (_, i) => (
+              <span
+                key={i}
+                title={i >= w.maxConcurrent && i < w.maxConcurrent + lightSlots ? "light slot (input triage, replans)" : undefined}
+                className={cn(
+                  "h-2 flex-1 rounded-sm",
+                  i < running.length ? "bg-sky-400" : "bg-surface-3",
+                  i >= w.maxConcurrent && i < w.maxConcurrent + lightSlots && "ring-1 ring-inset ring-violet-400/60",
+                )}
+              />
             ))}
             {w.maxConcurrent === 0 && <span className="text-[11px] text-amber-300">paused (limit 0)</span>}
           </div>
@@ -179,7 +191,7 @@ function YesNo({ v }: { v: boolean }) {
 }
 
 function LimitEditor({ w }: { w: Worker }) {
-  const [value, setValue] = useState(w.maxConcurrent);
+  const [value, setValue] = useSyncedValue(w.maxConcurrent);
   const dirty = value !== w.maxConcurrent;
   const save = useAction({
     fn: () => api.post(`/api/workers/${w.id}/limit`, { maxConcurrent: value }),
@@ -205,4 +217,45 @@ function LimitEditor({ w }: { w: Worker }) {
       )}
     </div>
   );
+}
+
+function LightSlotsEditor({ w }: { w: Worker }) {
+  const current = w.lightSlots ?? 0;
+  const [value, setValue] = useSyncedValue(current);
+  const dirty = value !== current;
+  const save = useAction({
+    fn: () => api.post(`/api/workers/${w.id}/limit`, { lightSlots: value }),
+    success: `${w.name ?? w.id}: ${value} light slot(s)`,
+    invalidate: [["workers"], ["overview"]],
+  });
+  return (
+    <div className="flex items-center gap-1">
+      <Tooltip content="Extra slots on top of max for short structured tasks (input triage, replans), so a user input never waits behind long builds (0 disables)">
+        <span className="text-subtle">light</span>
+      </Tooltip>
+      <Button size="icon-sm" variant="ghost" className="size-6" aria-label="Decrease light slots" onClick={() => setValue((v) => Math.max(0, v - 1))}>
+        <Minus />
+      </Button>
+      <span className="w-5 text-center font-mono text-[12px] tabular-nums">{value}</span>
+      <Button size="icon-sm" variant="ghost" className="size-6" aria-label="Increase light slots" onClick={() => setValue((v) => Math.min(8, v + 1))}>
+        <Plus />
+      </Button>
+      {dirty && (
+        <Button size="xs" onClick={() => save.mutate()} disabled={save.isPending}>
+          {save.isPending ? <Loader2 className="animate-spin" /> : <Cpu />} Apply
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/** Local editor state that follows the server value (e.g. changed elsewhere) until the user edits it. */
+function useSyncedValue(external: number): [number, Dispatch<SetStateAction<number>>] {
+  const [value, setValue] = useState(external);
+  const [base, setBase] = useState(external);
+  if (external !== base) {
+    setBase(external);
+    if (value === base) setValue(external);
+  }
+  return [value, setValue];
 }

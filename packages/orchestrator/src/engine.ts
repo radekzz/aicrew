@@ -29,6 +29,7 @@ import {
   NO_PROVIDER_SETTINGS,
   type GateResult,
   CLAUDE_RESUME_NOT_FOUND,
+  DEFAULT_LIGHT_SLOTS,
   TRANSIENT_ENVIRONMENT_FAILURE,
   type GlobalProviderSettings,
   type Heartbeat,
@@ -65,6 +66,19 @@ const PLANNING_LIVE: TaskStatus[] = ["PENDING", "READY", "QUEUED", "RUNNING", "R
 const TRIAGE: TaskType = "input-triage";
 /** Verification and delivery work superseded when a finished (or verifying) project gets new work. */
 const VERIFY: TaskType[] = ["quality", "security-review", "visual-review", "acceptance", "deliver", "retrospective"];
+/**
+ * Light tasks may use a worker's light slot (on top of its concurrency limit) and are leased before
+ * other work. Only structured-mode agent tasks that run no project tooling and need no task worktree
+ * (they run read-only in the integration checkout) and finish in minutes: the triage of a user input
+ * and an effective replan (a plan already applied; requested by an input, the user or a recovery).
+ * The initial planning, a "replan" before any plan was applied (it makes a full initial plan),
+ * reviews (task worktree), code tasks and system tasks (builds, tests, merges) are heavy.
+ * `projectTasks` are the tasks of the task's project.
+ */
+export function isLightTask(t: Task, projectTasks: Task[]): boolean {
+  return t.type === TRIAGE || (t.type === "planning" && isEffectiveReplan(t, projectTasks));
+}
+
 const KNOWN_ADAPTERS = ["generic", "nodejs", "react", "react-native", "python", "dotnet", "unity", "unreal", "blender"];
 
 const DEFAULT_ROLE: Partial<Record<TaskType, string>> = {
@@ -885,6 +899,7 @@ export class Orchestrator {
       capabilities: reg.capabilities,
       providers: reg.providers,
       maxConcurrent: existing?.configuredMax ?? reg.maxConcurrentAgents,
+      lightSlots: existing?.configuredLight ?? reg.lightSlots ?? DEFAULT_LIGHT_SLOTS,
       workspacesDir: reg.workspacesDir,
       priority: reg.priority,
       schedule: reg.schedule,
@@ -902,6 +917,12 @@ export class Orchestrator {
 
   setWorkerLimit(workerId: string, maxConcurrent: number): Worker {
     this.store.db.prepare("UPDATE workers SET configured_max = ?, max_concurrent = ? WHERE id = ?").run(maxConcurrent, maxConcurrent, workerId);
+    return this.store.getWorker(workerId)!;
+  }
+
+  /** Light slots of a worker (dashboard/API); kept across re-registrations like the concurrency limit. */
+  setWorkerLightSlots(workerId: string, lightSlots: number): Worker {
+    this.store.db.prepare("UPDATE workers SET configured_light = ?, light_slots = ? WHERE id = ?").run(lightSlots, lightSlots, workerId);
     return this.store.getWorker(workerId)!;
   }
 
@@ -955,13 +976,30 @@ export class Orchestrator {
         return [];
       }
     }
-    const running = this.store.listLeasedTasks().filter((t) => t.leaseWorkerId === workerId).length;
-    let free = Math.min(slots, worker.maxConcurrent - running);
-    if (res && res.memoryFreeMB < 1200 && running > 0) free = 0; // memory pressure on small machines
-    if (free <= 0) return [];
+    // Slot accounting: light tasks fill the light slots first and overflow into normal slots;
+    // heavy tasks only ever use normal slots. Limit 0 pauses the worker (light slots included).
+    const projectTasks = new Map<string, Task[]>();
+    const isLight = (t: Task): boolean => {
+      if (t.type === TRIAGE) return true;
+      if (t.type !== "planning") return false;
+      let all = projectTasks.get(t.projectId);
+      if (!all) projectTasks.set(t.projectId, (all = this.store.listTasks(t.projectId)));
+      return isLightTask(t, all);
+    };
+    const mine = this.store.listLeasedTasks().filter((t) => t.leaseWorkerId === workerId);
+    let lightRunning = mine.filter(isLight).length;
+    let heavyRunning = mine.length - lightRunning;
+    const lightSlots = worker.maxConcurrent > 0 ? Math.max(0, worker.lightSlots ?? DEFAULT_LIGHT_SLOTS) : 0;
+    const heavyFree = () => worker.maxConcurrent - heavyRunning - Math.max(0, lightRunning - lightSlots);
+    const lightFree = () => Math.max(0, heavyFree()) + Math.max(0, lightSlots - lightRunning);
+    if (res && res.memoryFreeMB < 1200 && mine.length > 0) return []; // memory pressure on small machines
+    if (lightFree() <= 0) return [];
 
     const out: LeasedTask[] = [];
-    const candidates = this.store.listTasksByStatus(["READY", "RETRYING"]).filter((t) => t.notBefore <= now);
+    // Light tasks first (a user input gets a reaction even when heavy work is queued). They cannot
+    // starve heavy work: a project has at most one live triage and one live plan at a time.
+    const ready = this.store.listTasksByStatus(["READY", "RETRYING"]).filter((t) => t.notBefore <= now);
+    const candidates = [...ready.filter(isLight), ...ready.filter((t) => !isLight(t))];
     const projects = new Map<string, Project>();
     const activeByProject = new Map<string, number>();
     // Integrations of one project are serialized (merge queue): the integration head cannot move
@@ -977,7 +1015,9 @@ export class Orchestrator {
     const holds = new Map<string, Set<string> | null>();
 
     for (const task of candidates) {
-      if (out.length >= free) break;
+      if (out.length >= slots || lightFree() <= 0) break;
+      const light = isLight(task);
+      if (!light && heavyFree() <= 0) continue; // only light tasks fit (light slot)
       let p = projects.get(task.projectId);
       if (!p) {
         p = this.store.getProject(task.projectId);
@@ -1146,6 +1186,8 @@ export class Orchestrator {
       }
       activeByProject.set(p.id, (activeByProject.get(p.id) ?? 0) + 1);
       if (task.type === "integrate") integrating.add(p.id);
+      if (light) lightRunning++;
+      else heavyRunning++;
       const fresh = this.store.getTask(task.id)!;
       out.push({
         executionId,

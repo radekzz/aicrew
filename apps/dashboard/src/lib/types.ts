@@ -211,6 +211,9 @@ export interface Worker {
   providers: ProviderStatus[];
   maxConcurrent: number;
   configuredMax: number | null;
+  /** Extra slots for light tasks (input triage, replans) on top of maxConcurrent; 0 disables. */
+  lightSlots: number;
+  configuredLight: number | null;
   workspacesDir: string;
   priority: number;
   schedule: Array<{ days: number[]; from: string; to: string }>;

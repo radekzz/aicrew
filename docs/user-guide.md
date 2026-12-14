@@ -50,7 +50,7 @@ Every loop has a limit; when it is reached the task or project becomes **BLOCKED
 | Project → Quality | Gate table with evidence and command output, findings, acceptance criteria, screenshots |
 | Project → Memory / Docs | Requirements, architecture, decisions, known issues, final report, retrospective |
 | Project → Settings | Change providers, parallelism, max tasks, delivery approval and **constraints** (shown to every agent) while the project runs |
-| Workers | Capabilities, CPU/memory/disk/battery, providers per worker, running tasks; change worker concurrency limits |
+| Workers | Capabilities, CPU/memory/disk/battery, providers per worker, running tasks; change worker concurrency limits (**max**) and **light** slots |
 | Providers | Installed / signed in / available per worker with detection time, Re-detect, how to connect each provider, optional provider settings, cooldowns after rate limits, success statistics |
 | Agents & skills | Create, edit, duplicate, customize, reset and delete roles and skills; lessons proposed by retrospectives (accept/reject) |
 | System | Control-plane memory and CPU, database size, sandbox status, audit log |
@@ -66,7 +66,8 @@ The dashboard updates live over a WebSocket.
 - **Approve delivery** - shown when the project's setting *Approve delivery before main changes* (`deliveryRequiresApproval`, wizard and Settings dialog) is on and delivery is ready: until you approve, the finished work stays on `studio/integration` and `main` is unchanged. The analysis switches this on by itself when the assignment says e.g. "don't commit until I say". The studio's own commits on `studio/*` branches are always allowed: they are its working mechanics, not your history.
 - **Needs your decision** - when an agent cannot resolve something without you (e.g. contradicting requirements), the task blocks with the question instead of retrying. Adjust the task's acceptance criteria (`PATCH /api/tasks/:id`) or the requirements, then Resume. For a question asked by an input triage, answer with **Add input**.
 - **Retry task / Cancel task** - per task.
-- **Worker limit** - lower or raise how many agents a worker runs in parallel.
+- **Worker limit** - lower or raise how many agents a worker runs in parallel (**max** on the Workers page; 0 pauses the worker).
+- **Light slots** - extra slots per worker (default 1, **light** on the Workers page, `lightSlots` in `config.json`, `STUDIO_LIGHT_SLOTS`) for short tasks that only read the project and answer in a structured form: the triage of a user input (`input-N-triage`) and a replan. They run on top of the worker limit, so an input gets a reaction within seconds even while long builds or test runs (e.g. Unity) occupy every normal slot. Light tasks are also started before other work when a normal slot is free; a project has at most one triage and one plan at a time, so other work is never starved. Code, review, integration, quality and other heavy tasks never use a light slot; the first planning of a project (also a replan requested before any plan was applied) is heavy too. While only the light slot is free, a worker checks for light tasks every 3 seconds. Set light slots to 0 to switch this off. Provider cooldowns (rate limits) and the worker's admission rules (battery, disk, memory, schedule) apply to light tasks as well.
 
 CLI equivalents: `pnpm studio project list|status ID|pause ID|resume ID|cancel ID|start ID`, `pnpm studio project input ID --text "..." [--file PATH]...` (each `--file` is attached as a text file) and `pnpm studio project inputs ID`. API: `POST /api/projects/:id/inputs` `{text, attachments?: [{name, content}]}`, `GET /api/projects/:id/inputs`.
 

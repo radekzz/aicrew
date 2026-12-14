@@ -286,4 +286,12 @@ CREATE TABLE project_inputs (
 CREATE INDEX idx_inputs_project ON project_inputs(project_id, seq);
 `,
   },
+  {
+    id: 3,
+    name: "worker_light_slots",
+    sql: `
+ALTER TABLE workers ADD COLUMN light_slots INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE workers ADD COLUMN configured_light INTEGER;
+`,
+  },
 ];

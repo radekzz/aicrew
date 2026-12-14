@@ -121,7 +121,7 @@ export function MissionControl({ data, onOpenTask, selectedTask }: { data: Proje
                     <div key={w.id} className="flex items-center gap-2.5 border-b border-border/60 px-3 py-1.5 last:border-0">
                       <span className={cn("size-2 rounded-full", TONE_CLASSES[toneOf(w.status)].dot)} />
                       <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{w.name ?? w.id}</span>
-                      <span className="text-[10.5px] text-subtle">{mine}/{w.maxConcurrent} slots</span>
+                      <span className="text-[10.5px] text-subtle" title={w.lightSlots ? "light slots run input triage and replans on top of the limit" : undefined}>{mine}/{w.maxConcurrent}{w.maxConcurrent > 0 && w.lightSlots ? ` +${w.lightSlots} light` : ""} slots</span>
                       <StatusBadge status={w.status} />
                     </div>
                   );

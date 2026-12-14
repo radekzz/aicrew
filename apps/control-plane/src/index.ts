@@ -35,6 +35,9 @@ import {
   isValidModelId,
   ProviderSettingsInput,
   WorkerRegistration,
+  MAX_LEASE_SLOTS,
+  MAX_LIGHT_SLOTS,
+  MAX_WORKER_CONCURRENCY,
   type StudioConfig,
 } from "@aicrew/shared";
 import { addProtectedRoots, probeMcpServer, readableGrantProblem, sandboxSupport } from "@aicrew/security";
@@ -59,7 +62,7 @@ function bearer(req: FastifyRequest): string | null {
   return null;
 }
 
-const SlotsBody = z.object({ slots: z.number().int().min(0).max(32), waitMs: z.number().int().min(0).max(30_000).default(0) });
+const SlotsBody = z.object({ slots: z.number().int().min(0).max(MAX_LEASE_SLOTS), waitMs: z.number().int().min(0).max(30_000).default(0) });
 
 /**
  * The control plane: authentication, worker registration, scheduling (via
@@ -288,8 +291,14 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
 
   app.get("/api/workers", async () => store.listWorkers());
   app.post<{ Params: { id: string } }>("/api/workers/:id/limit", async (req) => {
-    const { maxConcurrent } = z.object({ maxConcurrent: z.number().int().min(0).max(32) }).parse(req.body);
-    return orchestrator.setWorkerLimit(req.params.id, maxConcurrent);
+    const body = z
+      .object({ maxConcurrent: z.number().int().min(0).max(MAX_WORKER_CONCURRENCY).optional(), lightSlots: z.number().int().min(0).max(MAX_LIGHT_SLOTS).optional() })
+      .refine((b) => b.maxConcurrent !== undefined || b.lightSlots !== undefined, "maxConcurrent or lightSlots is required")
+      .parse(req.body);
+    if (!store.getWorker(req.params.id)) throw new NotFoundError("worker not found");
+    if (body.maxConcurrent !== undefined) orchestrator.setWorkerLimit(req.params.id, body.maxConcurrent);
+    if (body.lightSlots !== undefined) orchestrator.setWorkerLightSlots(req.params.id, body.lightSlots);
+    return store.getWorker(req.params.id);
   });
   app.get("/api/providers", async () => {
     const cooldowns = store.providerCooldowns();
@@ -578,7 +587,11 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     reply.raw.once("close", () => (gone = true));
     for (;;) {
       const tasks = gone ? [] : orchestrator.lease(id, slots);
-      if (tasks.length || gone || Date.now() >= end) return { tasks };
+      if (tasks.length || gone || Date.now() >= end) {
+        // The effective limits (dashboard changes included): the worker sizes its next request with them.
+        const w = store.getWorker(id);
+        return { tasks, limits: w ? { maxConcurrent: w.maxConcurrent, lightSlots: w.lightSlots } : null };
+      }
       await new Promise((r) => setTimeout(r, 500));
     }
   });

@@ -135,6 +135,10 @@ export interface Worker {
   providers: ProviderStatus[];
   maxConcurrent: number;
   configuredMax: number | null;
+  /** Light slots on top of maxConcurrent (input triage, replans); 0 disables. */
+  lightSlots: number;
+  /** Light slots set from the dashboard/API; wins over the worker's own config on re-registration. */
+  configuredLight: number | null;
   workspacesDir: string;
   priority: number;
   schedule: Array<{ days: number[]; from: string; to: string }>;
@@ -524,7 +528,7 @@ export class Store {
 
   // ----- workers ----------------------------------------------------------
 
-  upsertWorker(w: Omit<Worker, "registeredAt" | "configuredMax"> & { registeredAt?: number }): Worker {
+  upsertWorker(w: Omit<Worker, "registeredAt" | "configuredMax" | "configuredLight"> & { registeredAt?: number }): Worker {
     const existing = this.getWorker(w.id);
     if (existing) {
       this.update("workers", w.id, { ...w, registeredAt: existing.registeredAt });

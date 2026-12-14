@@ -5,12 +5,15 @@ import pino from "pino";
 import { createProviderRegistry } from "@aicrew/providers";
 import { createAdapterRegistry } from "@aicrew/adapters";
 import { executeTask } from "@aicrew/agent-runtime";
-import { assertStudioDirsOutsideInstall, loadConfig, studioReservedDirs, loadMcpServers, redact, registerSecretValues, sleep, type ArtifactRef, type LeasedTask, type ProviderStatus, type StudioConfig } from "@aicrew/shared";
+import { assertStudioDirsOutsideInstall, loadConfig, studioReservedDirs, loadMcpServers, redact, registerSecretValues, sleep, MAX_LEASE_SLOTS, type ArtifactRef, type LeasedTask, type ProviderStatus, type StudioConfig } from "@aicrew/shared";
 import type { ProviderRegistry } from "@aicrew/provider-sdk";
 import type { AdapterRegistry } from "@aicrew/project-sdk";
 import { detectCapabilities, sampleResources } from "./detect.ts";
 
 export { detectCapabilities, sampleResources } from "./detect.ts";
+
+/** Poll interval while only light slots are free (input triage then starts within a few seconds). */
+const LIGHT_POLL_MS = 3000;
 
 interface Running {
   lease: LeasedTask;
@@ -38,12 +41,19 @@ export class WorkerRuntime {
   private pendingDir: string;
   private timers: NodeJS.Timeout[] = [];
   private registered = false;
+  /**
+   * Effective limits from the control plane (a dashboard change wins over this worker's config);
+   * the control plane enforces them on every lease, the worker only sizes its requests with them.
+   */
+  private limits: { maxConcurrent: number; lightSlots: number };
+  private limitsCheckedAt = 0;
 
   constructor(cfg: StudioConfig, logger?: pino.Logger) {
     assertStudioDirsOutsideInstall(cfg); // workspaces never inside the studio installation folder
     this.cfg = cfg;
     this.log = logger ?? pino({ name: `worker:${cfg.workerId}`, level: process.env.LOG_LEVEL ?? "info" });
     this.pendingDir = join(cfg.workspacesDir, ".pending-completions");
+    this.limits = { maxConcurrent: cfg.maxConcurrentAgents, lightSlots: cfg.lightSlots ?? 1 };
     registerSecretValues([cfg.workerToken, cfg.adminToken]);
   }
 
@@ -101,8 +111,21 @@ export class WorkerRuntime {
     return [...new Set([...this.capabilities, ...this.providerStatus.filter((p) => p.available).map((p) => p.id)])];
   }
 
+  private applyLimits(l: { maxConcurrent?: number; lightSlots?: number } | null | undefined): void {
+    if (!l) return;
+    if (typeof l.maxConcurrent === "number") this.limits.maxConcurrent = l.maxConcurrent;
+    if (typeof l.lightSlots === "number") this.limits.lightSlots = l.lightSlots;
+  }
+
+  /** Slots to ask for: normal slots plus light slots (input triage, replans) minus what runs here. */
+  private freeSlots(): number {
+    if (this.limits.maxConcurrent <= 0) return 0;
+    const total = Math.min(MAX_LEASE_SLOTS, this.limits.maxConcurrent + Math.max(0, this.limits.lightSlots));
+    return total - this.running.size;
+  }
+
   async register(): Promise<void> {
-    await this.api("/api/worker/register", {
+    const res = await this.api<{ worker?: { maxConcurrent?: number; lightSlots?: number } }>("/api/worker/register", {
       workerId: this.cfg.workerId,
       name: this.cfg.workerId,
       platform: platform(),
@@ -110,6 +133,7 @@ export class WorkerRuntime {
       memoryGB: Math.round(totalmem() / 1024 ** 3),
       capabilities: this.caps(),
       maxConcurrentAgents: this.cfg.maxConcurrentAgents,
+      lightSlots: this.cfg.lightSlots ?? 1,
       providers: this.providerStatus,
       workspacesDir: this.cfg.workspacesDir,
       version: "0.1.0",
@@ -117,6 +141,7 @@ export class WorkerRuntime {
       schedule: [],
       resources: sampleResources(this.cfg.workspacesDir),
     });
+    this.applyLimits(res.worker);
     this.registered = true;
     this.log.info({ caps: this.caps(), providers: this.providerStatus.map((p) => `${p.id}:${p.available ? "ok" : "unavailable"}`) }, "registered with control plane");
   }
@@ -202,15 +227,32 @@ export class WorkerRuntime {
         await sleep(2000);
         continue;
       }
-      const slots = this.cfg.maxConcurrentAgents - this.running.size;
+      // With every normal slot busy the request still goes out while a light slot is free: the
+      // control plane then only hands out light tasks (input triage, replans).
+      const slots = this.freeSlots();
       if (slots <= 0) {
+        // Full or paused (limit 0): an empty request now and then picks up a limit changed in the dashboard.
+        if (Date.now() - this.limitsCheckedAt > 10_000) {
+          this.limitsCheckedAt = Date.now();
+          await this.api<{ limits?: { maxConcurrent: number; lightSlots: number } | null }>("/api/worker/lease", { slots: 0, waitMs: 0 })
+            .then((r) => this.applyLimits(r.limits))
+            .catch(() => undefined);
+        }
         await sleep(1000);
         continue;
       }
+      // Only light slots free: no long poll (the control plane would re-scan every 500 ms for this
+      // worker while it is busy for many minutes); a short request every few seconds is enough.
+      const lightOnly = this.running.size >= this.limits.maxConcurrent;
       try {
-        const res = await this.api<{ tasks: LeasedTask[] }>("/api/worker/lease", { slots, waitMs: 20_000 }, 35_000);
+        const res = await this.api<{ tasks: LeasedTask[]; limits?: { maxConcurrent: number; lightSlots: number } | null }>(
+          "/api/worker/lease",
+          { slots, waitMs: lightOnly ? 0 : 20_000 },
+          35_000,
+        );
+        this.applyLimits(res.limits);
         for (const lease of res.tasks) this.run(lease);
-        if (res.tasks.length === 0) await sleep(250);
+        if (res.tasks.length === 0) await sleep(lightOnly ? LIGHT_POLL_MS : 250);
       } catch (e) {
         this.log.warn({ err: (e as Error).message }, "lease request failed");
         await sleep(3000);

@@ -95,7 +95,7 @@ async function doctor(cfg: StudioConfig | null): Promise<number> {
   console.log(c.ok(caps.join(", ")));
   if (!caps.includes("playwright")) console.log(c.warn("Playwright Chromium missing: visual verification will be 'blocked'. Run `pnpm run setup`."));
   console.log(c.bold("\nControl plane"));
-  console.log(c.ok(`bind ${cfg.host}:${cfg.port}${cfg.tls ? " (TLS)" : ""}; worker → ${cfg.serverUrl}; worker id ${cfg.workerId}; max concurrent agents ${cfg.maxConcurrentAgents}`));
+  console.log(c.ok(`bind ${cfg.host}:${cfg.port}${cfg.tls ? " (TLS)" : ""}; worker → ${cfg.serverUrl}; worker id ${cfg.workerId}; max concurrent agents ${cfg.maxConcurrentAgents} (+${cfg.lightSlots} light)`));
   if (!(await portFree(cfg.host === "0.0.0.0" ? "127.0.0.1" : cfg.host, cfg.port))) console.log(c.warn(`port ${cfg.port} is in use (studio already running?)`));
   if (!existsSync(join(repoRoot, "apps", "dashboard", "dist", "index.html"))) console.log(c.warn("dashboard not built yet (`pnpm build`); `pnpm studio:start` builds it automatically"));
   console.log(problems ? c.warn(`\n${problems} problem(s) found\n`) : c.ok("\nAll checks passed\n"));

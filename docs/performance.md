@@ -22,7 +22,7 @@ Before a fix found during the real run, the worker's long-poll returned after 0.
 | Supervising one agent session | 69 MB | ≈ 0 % |
 | Claude Code agent process (child of the worker) | 164 MB | 1-10 % (bursty) |
 
-Heavy resource usage comes from project commands (npm install, builds, test runners, Chromium for visual checks) and is bounded by the worker's `maxConcurrentAgents` (default 2 on 16 GB) and the admission rules: no new work below 20 % battery, below 2 GB free disk, or below 1.2 GB available memory while tasks are running.
+Heavy resource usage comes from project commands (npm install, builds, test runners, Chromium for visual checks) and is bounded by the worker's `maxConcurrentAgents` (default 2 on 16 GB; the light slot, default 1, adds one more AI session for input triage or a replan, which run no project commands) and the admission rules: no new work below 20 % battery, below 2 GB free disk, or below 1.2 GB available memory while tasks are running.
 
 ## Storage
 

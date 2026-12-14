@@ -389,6 +389,11 @@ export const ProviderStatus = z.object({
 });
 export type ProviderStatus = z.infer<typeof ProviderStatus>;
 
+/** Upper bounds of a worker's concurrency limit and light slots (a lease asks for at most their sum). */
+export const MAX_WORKER_CONCURRENCY = 32;
+export const MAX_LIGHT_SLOTS = 8;
+export const MAX_LEASE_SLOTS = MAX_WORKER_CONCURRENCY + MAX_LIGHT_SLOTS;
+
 export const WorkerRegistration = z.object({
   workerId: z.string().min(1).max(80).regex(/^[A-Za-z0-9._-]+$/),
   name: z.string().optional(),
@@ -396,7 +401,12 @@ export const WorkerRegistration = z.object({
   architecture: z.string(),
   memoryGB: z.number(),
   capabilities: z.array(z.string()),
-  maxConcurrentAgents: z.number().int().min(1).max(32),
+  maxConcurrentAgents: z.number().int().min(1).max(MAX_WORKER_CONCURRENCY),
+  /**
+   * Light slots: short structured tasks (input triage, replans) this worker may run on top of
+   * maxConcurrentAgents (0 disables). Optional: workers that predate it get the default (1).
+   */
+  lightSlots: z.number().int().min(0).max(MAX_LIGHT_SLOTS).optional(),
   providers: z.array(ProviderStatus),
   workspacesDir: z.string(),
   version: z.string().optional(),

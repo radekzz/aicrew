@@ -3,6 +3,7 @@ import { hostname, totalmem } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { z } from "zod";
 import { expandHome, isInsidePathReal, newToken, pathsOverlap } from "./util.ts";
+import { MAX_LIGHT_SLOTS } from "./schemas.ts";
 
 export const StudioConfigFile = z.object({
   adminToken: z.string().min(16),
@@ -12,6 +13,8 @@ export const StudioConfigFile = z.object({
   serverUrl: z.string().optional(),
   workerId: z.string().optional(),
   maxConcurrentAgents: z.number().int().optional(),
+  /** Light slots on top of maxConcurrentAgents for short structured tasks (input triage, replans); 0 disables. Default 1. */
+  lightSlots: z.number().int().min(0).max(MAX_LIGHT_SLOTS).optional(),
   workspacesDir: z.string().optional(),
   /** Root folder where every new project gets its own sub-folder (the project's git repository). */
   projectsDir: z.string().optional(),
@@ -47,6 +50,8 @@ export interface StudioConfig extends StudioConfigFile {
   /** projectsDir came from config.json or STUDIO_PROJECTS_DIR (not the built-in default). */
   projectsDirExplicit: boolean;
   maxConcurrentAgents: number;
+  /** Extra slots for light tasks (see StudioConfigFile.lightSlots). */
+  lightSlots: number;
   repoRoot: string;
   /** The AICrew Studio installation folder (its own git repository). Projects and studio data never live inside it. */
   installRoot: string;
@@ -112,6 +117,14 @@ function defaultConcurrency(): number {
   return 4;
 }
 
+/** Default number of light slots per worker (input triage and replans never wait behind long builds). */
+export const DEFAULT_LIGHT_SLOTS = 1;
+
+function lightSlotsFrom(env: string | undefined, file: number | undefined): number {
+  const n = env !== undefined && env.trim() !== "" ? Number(env) : (file ?? DEFAULT_LIGHT_SLOTS);
+  return Number.isInteger(n) ? Math.min(MAX_LIGHT_SLOTS, Math.max(0, n)) : DEFAULT_LIGHT_SLOTS;
+}
+
 export function loadConfig(opts: { home?: string; repoRoot?: string; installRoot?: string; allowMissing?: boolean } = {}): StudioConfig {
   const home = opts.home ?? studioHome();
   const path = configPath(home);
@@ -149,6 +162,7 @@ export function loadConfig(opts: { home?: string; repoRoot?: string; installRoot
     projectsDir: expandHome(env.STUDIO_PROJECTS_DIR ?? file.projectsDir ?? DEFAULT_PROJECTS_DIR),
     projectsDirExplicit: Boolean(env.STUDIO_PROJECTS_DIR ?? file.projectsDir),
     maxConcurrentAgents: Number(env.STUDIO_MAX_CONCURRENT ?? file.maxConcurrentAgents ?? defaultConcurrency()),
+    lightSlots: lightSlotsFrom(env.STUDIO_LIGHT_SLOTS, file.lightSlots),
     repoRoot: opts.repoRoot ?? findRepoRoot(),
     installRoot: resolve(opts.installRoot ?? studioInstallRoot()),
     ollama: { ...file.ollama, host: env.OLLAMA_HOST ?? file.ollama.host },

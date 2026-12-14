@@ -85,6 +85,7 @@ A project's workspace lives on one worker (its *home worker*). To let several ma
 | `STUDIO_ADMIN_TOKEN`, `STUDIO_WORKER_TOKEN` | generated | override the generated tokens |
 | `STUDIO_WORKER_ID` / `workerId` | host name | worker identity |
 | `STUDIO_MAX_CONCURRENT` / `maxConcurrentAgents` | 1 (≤ 8 GB RAM), 2 (≤ 16 GB), 3 (≤ 32 GB), 4 | parallel agent sessions per worker |
+| `STUDIO_LIGHT_SLOTS` / `lightSlots` | 1 | extra slots (0-8) for light tasks (input triage, replans) on top of `maxConcurrentAgents`; 0 disables |
 | `STUDIO_PROJECTS_DIR` / `projectsDir` | `~/aicrew-projects` | root for new projects, each in `<root>/<name>`; also editable in System → Studio settings |
 | `STUDIO_WORKSPACES_DIR` / `workspacesDir` | `$STUDIO_HOME/workspaces` | studio worktrees (integration, tasks) on this worker |
 | `STUDIO_NO_OPEN` | - | `1` = `studio:start` does not open the browser |
