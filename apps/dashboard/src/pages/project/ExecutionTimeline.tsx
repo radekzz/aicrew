@@ -65,6 +65,7 @@ export function ExecutionTimeline({ executions, tasks, now, onOpenTask }: { exec
                               {e.provider ?? "system"} · {e.status} · {formatDuration(e.durationMs ?? now - e.startedAt)}
                             </div>
                             {e.failureClass && <div className="text-red-300">{e.failureClass}</div>}
+                            {e.error && <div className="max-w-80 line-clamp-3 text-[11px] text-muted">{e.error}</div>}
                           </div>
                         }
                       >

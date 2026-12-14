@@ -10,6 +10,7 @@ import {
   newId,
   newToken,
   NewProjectInput,
+  normalizeCapabilities,
   outputJsonSchema,
   PlanOutput,
   ProjectSettings,
@@ -37,7 +38,7 @@ import { selectSkills } from "@aicrew/skills-engine";
 import type { Catalog } from "./catalog.ts";
 import { ProjectMemory } from "./memory.ts";
 import { routeProvider, routingContext } from "./routing.ts";
-import { countOpenPlannedTasks, systemPrompt, taskPrompt } from "./prompts.ts";
+import { isEffectiveReplan, keptChain, keptOnReplan, keptTargetIds, systemPrompt, taskPrompt } from "./prompts.ts";
 import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
 import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
 
@@ -46,6 +47,10 @@ const WORK_TYPES: TaskType[] = ["implement", "repair", "conflict", "docs", "revi
 const ACTIVE: TaskStatus[] = ["READY", "QUEUED", "RUNNING", "RETRYING"];
 const TERMINAL: TaskStatus[] = ["COMPLETED", "CANCELLED", "BLOCKED"];
 const PROVIDER_FAILURES = new Set(["rate_limited", "provider_failure", "infrastructure_failure"]);
+/** Task types a replan never replaces (project set-up and planning itself). */
+const NOT_REPLACED: TaskType[] = ["bootstrap", "analysis", "architecture", "planning", "preview"];
+/** While planning runs, only these statuses count as "live" and hold back other work of the project. */
+const PLANNING_LIVE: TaskStatus[] = ["PENDING", "READY", "QUEUED", "RUNNING", "RETRYING"];
 const KNOWN_ADAPTERS = ["generic", "nodejs", "react", "react-native", "python", "dotnet", "unity", "unreal", "blender"];
 
 const DEFAULT_ROLE: Partial<Record<TaskType, string>> = {
@@ -263,7 +268,8 @@ export class Orchestrator {
           this.store.updateTask(t.id, { status: "CANCELLED", blockedReason: `superseded on resume: ${t.blockedReason ?? ""}` });
           continue;
         }
-        this.store.updateTask(t.id, { status: "READY", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
+        // PENDING, not READY: advance() promotes it only once its dependencies are satisfied.
+        this.store.updateTask(t.id, { status: "PENDING", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
       }
       this.store.addEvent({ projectId: id, type: "project.retried", level: "decision", message: "Project resumed from blocked state; blocked tasks re-queued with fresh budgets" });
     }
@@ -288,12 +294,24 @@ export class Orchestrator {
   replanProject(id: string, reason: string): Task {
     const p = this.mustProject(id);
     const n = (p.counters.replans ?? 0) + 1;
+    // Any other unfinished plan (pending, retried, leased or blocked) is superseded: only one plan may ever apply.
+    for (const old of this.store.listTasks(id)) {
+      if (old.type === "planning" && old.status !== "COMPLETED" && old.status !== "CANCELLED") this.supersedePlanning(old, `replan-${n}`);
+    }
+    // Running work that this replan will replace is stopped now, freeing worker slots for the planner.
+    // If the replan then ends blocked or cancelled, the project blocks with a reason (see advance()).
+    const tasks = this.store.listTasks(id);
+    if (tasks.some((x) => x.type === "planning" && x.status === "COMPLETED")) {
+      const stopped = this.replaceable(tasks, null).filter((x) => x.leaseExecutionId);
+      for (const x of stopped) this.cancelWithExecution(x, `replaced by replan-${n} (stopped when the replan was requested)`);
+      if (stopped.length) this.store.addEvent({ projectId: id, type: "plan.replaced", level: "decision", message: `Replan requested: stopped ${stopped.length} running task(s) it will replace: ${truncateMiddle(stopped.map((x) => x.key).join(", "), 400)}` });
+    }
     this.store.updateProject(id, { counters: { ...p.counters, replans: n }, phase: "PLANNING", status: p.status === "blocked" ? "running" : p.status, blocker: null });
     const t = this.addTask(p, {
       key: `replan-${n}`,
       type: "planning",
       title: `Replan (#${n})`,
-      description: `Revise the remaining plan. Reason: ${reason}`,
+      description: `Replace all unfinished work with a new plan (completed work stays). Reason: ${reason}`,
       priority: 95,
       complexity: "complex",
       role: "orchestrator",
@@ -304,9 +322,64 @@ export class Orchestrator {
     return t;
   }
 
+  /** Unfinished tasks a replan cancels: everything except set-up/planning, the replan itself and kept (approved, merging) work. */
+  private replaceable(tasks: Task[], replanTask: Task | null): Task[] {
+    const kept = new Set(keptChain(tasks, replanTask).map((t) => t.id));
+    return tasks.filter((t) => t.id !== replanTask?.id && !NOT_REPLACED.includes(t.type) && t.status !== "COMPLETED" && t.status !== "CANCELLED" && !kept.has(t.id));
+  }
+
+  /** Cancels a planning task replaced by a newer plan; a running execution is stopped and its result ignored. */
+  private supersedePlanning(t: Task, byKey: string): void {
+    this.cancelWithExecution(t, `superseded by ${byKey}`, { supersededBy: byKey });
+    this.store.addEvent({ projectId: t.projectId, taskId: t.id, type: "task.cancelled", level: "decision", message: `${t.key} superseded by ${byKey}; its plan will not be applied` });
+  }
+
+  /** Cancels a task and stops its running execution (heartbeats tell the worker; a late completion is ignored). */
+  private cancelWithExecution(t: Task, reason: string, input?: Record<string, unknown>): void {
+    if (t.leaseExecutionId) {
+      this.cancelRequests.set(t.leaseExecutionId, reason);
+      const ex = this.store.getExecution(t.leaseExecutionId);
+      if (ex && ex.status === "running") this.store.updateExecution(ex.id, { status: "cancelled", endedAt: Date.now(), error: reason });
+    }
+    this.store.updateTask(t.id, {
+      status: "CANCELLED",
+      blockedReason: `${reason}${t.blockedReason ? `: ${t.blockedReason}` : ""}`,
+      leaseExecutionId: null,
+      leaseToken: null,
+      leaseExpiresAt: null,
+      leaseWorkerId: null,
+      ...(input ? { input: { ...t.input, ...input } } : {}),
+    });
+  }
+
+  /** A cancelled stale plan must not leave the project waiting in PLANNING with no planning task left. */
+  private afterStalePlan(projectId: string): void {
+    const p = this.mustProject(projectId);
+    const tasks = this.store.listTasks(projectId);
+    if (p.phase !== "PLANNING" || tasks.some((t) => t.type === "planning" && !TERMINAL.includes(t.status))) return;
+    if (tasks.some((t) => (t.type === "implement" || t.type === "docs") && t.status !== "CANCELLED")) {
+      this.store.updateProject(projectId, { phase: "IMPLEMENTATION" });
+    } else {
+      this.blockProject(projectId, "The planning result was stale and no other plan is pending; use Replan to create a new plan.");
+    }
+  }
+
+  /** Why a planning result must not be applied (null = apply). Guards against two plans for one project. */
+  private stalePlanReason(t: Task): string | null {
+    if (t.input.supersededBy) return `superseded by ${String(t.input.supersededBy)}`;
+    const tasks = this.store.listTasks(t.projectId);
+    if (isEffectiveReplan(t, tasks)) return null;
+    const planned = tasks.filter((x) => (x.type === "implement" || x.type === "docs") && x.status !== "CANCELLED");
+    return planned.length ? `the project already has ${planned.length} planned task(s) from another plan` : null;
+  }
+
   retryTask(taskId: string): Task {
     const t = this.mustTask(taskId);
     if (!["BLOCKED", "FAILED", "CANCELLED"].includes(t.status)) return t;
+    if (t.type === "planning" && t.input.supersededBy) {
+      // Its result would be ignored anyway (one plan per project): do not spend an agent session on it.
+      throw Object.assign(new Error(`${t.key} was superseded by ${String(t.input.supersededBy)} and cannot be retried; use Replan instead`), { statusCode: 409 });
+    }
     const p = this.mustProject(t.projectId);
     if (p.status === "blocked" || p.status === "cancelled") this.store.updateProject(p.id, { status: "running", blocker: null });
     const updated = this.store.updateTask(taskId, { status: "PENDING", attempts: 0, reviewCycles: 0, blockedReason: null, notBefore: 0, lastFingerprint: null });
@@ -420,6 +493,8 @@ export class Orchestrator {
     const activeByProject = new Map<string, number>();
     for (const t of this.store.listLeasedTasks()) activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
     const rctx = routingContext(this.store);
+    /** projectId -> null (no planning live) or the ids still allowed to run (kept, merging work). */
+    const holds = new Map<string, Set<string> | null>();
 
     for (const task of candidates) {
       if (out.length >= free) break;
@@ -430,14 +505,38 @@ export class Orchestrator {
         projects.set(p.id, p);
       }
       if (p.status !== "running") continue;
-      if ((activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) continue;
+      // Planning is exempt from the per-project limit: replaced work still running must not delay the plan replacing it.
+      if (task.type !== "planning" && (activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) continue;
+      // While a plan is being made, other work waits: a replan would replace it anyway.
+      if (task.type !== "planning") {
+        if (!holds.has(p.id)) {
+          const all = this.store.listTasks(p.id);
+          const planners = all.filter((t) => t.type === "planning" && PLANNING_LIVE.includes(t.status));
+          // Allowed while planning: the live kept set plus every chain frozen into a live replan.
+          holds.set(p.id, planners.length ? new Set([...keptOnReplan(all), ...planners.flatMap((r) => keptChain(all, r))].map((t) => t.id)) : null);
+        }
+        const hold = holds.get(p.id);
+        if (hold && !hold.has(task.id)) continue; // kept integrations still finish while planning runs
+      }
       // Workspace affinity: the repo lives on the home worker unless a git remote is configured for sync.
       if (task.type !== "bootstrap" && p.homeWorkerId && p.homeWorkerId !== workerId && !p.settings.gitRemote) continue;
       if (task.type === "bootstrap" && p.settings.homeWorkerId && p.settings.homeWorkerId !== workerId) continue;
       if (["integrate", "quality", "deliver", "preview"].includes(task.type) && p.homeWorkerId && p.homeWorkerId !== workerId) continue;
+      // Defensive: never start a task before its dependencies are done (whatever put it in READY).
+      const unmet = task.dependencies.filter((k) => {
+        const d = this.store.getTaskByKey(p!.id, k);
+        return d && d.status !== "COMPLETED" && d.status !== "CANCELLED";
+      });
+      if (unmet.length) {
+        if (this.store.transitionTask(task.id, ["READY", "RETRYING"], { status: "PENDING" })) {
+          this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key} was ready but its dependencies are not done (${unmet.join(", ")}); moved back to pending` });
+        }
+        continue;
+      }
       const excluded = (task.input.excludeWorkers as string[] | undefined) ?? [];
       if (excluded.includes(workerId)) continue;
-      const missing = task.requiredCaps.filter((c) => !worker.capabilities.includes(c));
+      // Normalised at scheduling time too: tasks stored before normalisation existed may carry prose.
+      const missing = normalizeCapabilities(task.requiredCaps).caps.filter((c) => !worker.capabilities.includes(c));
       if (missing.length) {
         this.notifyOnce(`caps:${task.id}:${workerId}`, () =>
           this.store.addEvent({ projectId: p!.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key} needs capabilities [${missing.join(", ")}] not offered by ${workerId}` }),
@@ -483,6 +582,14 @@ export class Orchestrator {
           limit: 5,
         });
         const resume = task.input.resume as { provider?: string; sessionId?: string } | undefined;
+        if (task.type === "planning" && task.input.replan) {
+          // Freeze the kept list shown to the planner: exactly this set is kept when its plan applies.
+          // A retry of the replan keeps what earlier attempts already promised (the chain may have moved on since).
+          const before = Array.isArray(task.input.keptTargets) ? (task.input.keptTargets as string[]) : [];
+          const input = { ...task.input, keptTargets: [...new Set([...before, ...keptTargetIds(this.store.listTasks(p.id))])] };
+          this.store.updateTask(task.id, { input });
+          task.input = input;
+        }
         agent = {
           provider,
           model,
@@ -590,10 +697,14 @@ export class Orchestrator {
   complete(executionId: string, c: ExecutionCompletion): { accepted: boolean; reason?: string } {
     const ex = this.store.getExecution(executionId);
     if (!ex) return { accepted: false, reason: "unknown execution" };
-    if (ex.status !== "running") return { accepted: true, reason: "duplicate completion ignored" };
+    if (ex.status !== "running") {
+      this.cancelRequests.delete(executionId);
+      return { accepted: true, reason: "duplicate completion ignored" };
+    }
     const task = this.store.getTask(ex.taskId);
     if (!task || task.leaseExecutionId !== executionId || task.leaseToken !== c.leaseToken) {
       this.store.updateExecution(executionId, { status: "lost", endedAt: Date.now(), error: "stale lease (task was re-assigned)" });
+      this.cancelRequests.delete(executionId);
       return { accepted: false, reason: "stale lease" };
     }
     const now = Date.now();
@@ -622,9 +733,15 @@ export class Orchestrator {
     this.cancelRequests.delete(executionId);
 
     const fresh = this.store.getTask(task.id)!;
+    const stalePlan = fresh.type === "planning" && fresh.status !== "CANCELLED" ? this.stalePlanReason(fresh) : null;
     try {
       if (fresh.status === "CANCELLED") {
         /* user cancelled while running: keep cancelled */
+      } else if (stalePlan) {
+        // Not a failure (no retry): a newer plan owns the project's task graph.
+        this.store.updateTask(task.id, { status: "CANCELLED", blockedReason: `stale plan ignored: ${stalePlan}` });
+        this.store.addEvent({ projectId: task.projectId, taskId: task.id, type: "plan.superseded", level: "warn", message: `${task.key}: result ignored because the plan is stale (${stalePlan}); no tasks were created` });
+        this.afterStalePlan(task.projectId);
       } else if (c.status === "cancelled") {
         this.store.updateTask(task.id, { status: "READY", attempts: Math.max(0, fresh.attempts - 1) });
       } else if (c.status === "failed") {
@@ -635,12 +752,13 @@ export class Orchestrator {
     } catch (e) {
       // A malformed agent output must not crash the engine: treat as a task failure.
       this.log("error", `completion handler failed for ${task.key}`, e);
+      const error = `Invalid result: ${(e as Error).message}`;
       this.handleFailure(this.store.getTask(task.id)!, this.store.getExecution(executionId)!, {
         ...c,
         status: "failed",
         // The agent answered but its output was unusable: counts as an attempt (not a provider outage).
         failureClass: "implementation_bug",
-        error: `Invalid result: ${(e as Error).message}`,
+        error,
       });
     }
     this.advance(task.projectId);
@@ -762,6 +880,9 @@ export class Orchestrator {
       const latest = planning[planning.length - 1];
       if (latest && latest.status === "BLOCKED" && live(["planning"]).length === 0) {
         this.blockProject(projectId, `${latest.title} failed: ${latest.blockedReason}`);
+      } else if (latest && latest.status === "CANCELLED" && live(["planning"]).length === 0) {
+        // E.g. a cancelled replan: never leave the project waiting in PLANNING without a plan.
+        this.blockProject(projectId, `${latest.title} was cancelled and no plan is pending; use Replan to create a new plan.`);
       }
       return;
     }
@@ -875,7 +996,7 @@ export class Orchestrator {
         };
         this.memory.put(p.id, "commands.json", JSON.stringify(commands, null, 2));
         this.memory.put(p.id, "skills.json", JSON.stringify(a.skills));
-        this.memory.put(p.id, "capabilities.json", JSON.stringify(a.requiredCapabilities));
+        this.memory.put(p.id, "capabilities.json", JSON.stringify(this.normalizeCaps(p.id, task, a.requiredCapabilities)));
         this.memory.put(p.id, "interfaces/overview.md", a.interfaces.map((i) => `## ${i.name}\n\n${i.description}\n`).join("\n"));
         const adapter = p.settings.adapter ?? (KNOWN_ADAPTERS.includes(a.adapter) ? a.adapter : "generic");
         this.store.updateProject(p.id, { adapter, commands, phase: "PLANNING" });
@@ -893,7 +1014,8 @@ export class Orchestrator {
       case "docs":
       case "repair":
       case "conflict": {
-        const report = ImplementationReport.parse(out);
+        // verificationPending defaults to [] for providers/outputs that predate the field.
+        const report = ImplementationReport.parse({ verificationPending: [], ...out });
         if (!c.commit && task.type !== "conflict") {
           this.handleFailure(task, ex, { ...c, status: "failed", failureClass: "implementation_bug", error: `The agent produced no code changes. Report: ${report.summary}` });
           return;
@@ -906,6 +1028,15 @@ export class Orchestrator {
             error: `Implementation reported incomplete items: ${report.incomplete.join("; ")}`,
           });
           return;
+        }
+        if (report.verificationPending.length) {
+          const ran = c.gates.filter((g) => g.status !== "not_applicable").map((g) => `${g.gate}:${g.status}`).join(", ");
+          this.store.addEvent({
+            projectId: p.id,
+            taskId: task.id,
+            type: "verification.studio",
+            message: `${task.key}: checks the agent could not run (${truncateMiddle(report.verificationPending.join("; "), 300)}) were run by the studio: ${ran || "no gates"}`,
+          });
         }
         this.store.updateTask(task.id, { commitSha: c.commit, result: { ...report, diffStat: c.diffStat }, validation: { gates: c.gates } });
         const target = task.input.targetTaskId ? this.mustTask(String(task.input.targetTaskId)) : task;
@@ -1052,88 +1183,139 @@ export class Orchestrator {
     }
   }
 
+  /**
+   * Validates and applies a plan. An effective replan REPLACES the project's unfinished work: every
+   * unfinished task is cancelled and the plan's tasks become the remaining work; completed tasks stay.
+   * Invalid plans throw (the planner retries with the error as feedback).
+   */
   private applyPlan(p: Project, task: Task, plan: PlanOutput, c: ExecutionCompletion): void {
     const existing = this.store.listTasks(p.id);
-    const reserved = new Set(existing.map((t) => t.key));
-    const isReplan = Boolean(task.input.replan);
+    const isReplan = isEffectiveReplan(task, existing);
     const max = p.settings.autonomy.maxTasks;
     const workTasks = plan.tasks;
-    // Replans are limited by the work still open, not by what was already delivered.
-    const activeExisting = countOpenPlannedTasks(existing);
     if (workTasks.length === 0 && !isReplan) throw new Error("Plan contains no tasks");
-    if (workTasks.length + (isReplan ? activeExisting : 0) > max) {
-      throw new Error(`Plan has ${workTasks.length} tasks; the project limit is ${max}. Merge related work into fewer, larger tasks.`);
+    if (workTasks.length > max) throw new Error(`Plan has ${workTasks.length} tasks; the project limit is ${max}. Merge related work into fewer, larger tasks.`);
+
+    // Keys: unique within the plan, never the key of finished work: COMPLETED tasks and, on a replan,
+    // kept tasks (approved by review and being merged). Dependencies may point to those.
+    const completed = new Set([...existing.filter((t) => t.status === "COMPLETED").map((t) => t.key), ...(isReplan ? keptChain(existing, task).map((t) => t.key) : [])]);
+    const slugs = workTasks.map((t, i) => slugify(t.key, 30) || `t${i + 1}`);
+    const dupes = [...new Set([...workTasks.map((t) => t.key).filter((k, i, a) => a.indexOf(k) !== i), ...slugs.filter((k, i, a) => a.indexOf(k) !== i)])];
+    if (dupes.length) throw new Error(`Duplicate task keys in the plan: ${dupes.join(", ")}. Every task needs a unique key.`);
+    const reused = [...new Set(slugs.filter((k) => completed.has(k)))];
+    if (reused.length) {
+      throw new Error(`Task key(s) ${reused.join(", ")} are already used by COMPLETED (or approved and merging) tasks. That work stays done: do not plan it again, and give new work new keys.`);
     }
-    // Key normalisation + collision handling
+    // Keys of replaced (cancelled) tasks get a suffix: branches and task rows stay distinct.
+    const reserved = new Set(existing.map((t) => t.key));
     const keyMap = new Map<string, string>();
-    for (const t of workTasks) {
-      let k = slugify(t.key, 30) || `t${keyMap.size + 1}`;
-      while (reserved.has(k) || [...keyMap.values()].includes(k)) k = `${k}-n`;
+    const used = new Set<string>();
+    workTasks.forEach((t, i) => {
+      let k = slugs[i];
+      while (reserved.has(k) || used.has(k)) k = `${k}-n`;
+      used.add(k);
       keyMap.set(t.key, k);
-    }
-    const resolveDep = (d: string) => keyMap.get(d) ?? (reserved.has(d) ? d : null);
-    // Cycle detection (Kahn)
-    const nodes = workTasks.map((t) => keyMap.get(t.key)!);
-    const edges = new Map(nodes.map((n) => [n, new Set<string>()]));
-    workTasks.forEach((t) => {
-      for (const d of t.dependsOn) {
-        const r = keyMap.get(d);
-        if (r && r !== keyMap.get(t.key)) edges.get(keyMap.get(t.key)!)!.add(r);
-      }
+      keyMap.set(slugs[i], k);
     });
-    const indeg = new Map(nodes.map((n) => [n, edges.get(n)!.size]));
+
+    // Dependencies: only new keys or COMPLETED tasks (never a task that is or will be cancelled).
+    const deps = new Map<string, string[]>();
+    const invalid: string[] = [];
+    const droppedDeps: string[] = [];
+    for (const t of workTasks) {
+      const own = keyMap.get(t.key)!;
+      const resolved: string[] = [];
+      for (const d of t.dependsOn) {
+        const r = keyMap.get(d) ?? keyMap.get(slugify(d, 30)) ?? (completed.has(d) ? d : null);
+        if (!r && !reserved.has(d)) droppedDeps.push(`${t.key} -> ${d}`); // never existed (typo): ignored, reported
+        else if (!r || r === own) invalid.push(`${t.key} -> ${d}`);
+        else if (!resolved.includes(r)) resolved.push(r);
+      }
+      deps.set(own, resolved);
+    }
+    if (invalid.length) {
+      throw new Error(
+        `Invalid dependencies: ${invalid.join(", ")}. A task may depend only on other tasks of this plan (by key) or on COMPLETED/kept tasks, never on unfinished tasks that this plan replaces${completed.size ? ` (${truncateMiddle([...completed].join(", "), 600)})` : ""}, never on itself.`,
+      );
+    }
+    // Cycle detection (Kahn) over the new tasks.
+    const nodes = [...deps.keys()];
+    const indeg = new Map(nodes.map((n) => [n, deps.get(n)!.filter((d) => deps.has(d)).length]));
     const queue = nodes.filter((n) => indeg.get(n) === 0);
     let seen = 0;
     while (queue.length) {
       const n = queue.shift()!;
       seen++;
-      for (const m of nodes) if (edges.get(m)!.has(n)) {
+      for (const m of nodes) if (deps.get(m)!.includes(n)) {
         indeg.set(m, indeg.get(m)! - 1);
         if (indeg.get(m) === 0) queue.push(m);
       }
     }
     if (seen !== nodes.length) throw new Error("The task graph contains a circular dependency. Produce an acyclic plan.");
 
+    this.store.tx(() => this.writePlan(p, task, plan, c, { isReplan, keyMap, deps, droppedDeps }));
+  }
+
+  /** Persists a validated plan; runs in one transaction so a failure never leaves a partial task set. */
+  private writePlan(p: Project, task: Task, plan: PlanOutput, c: ExecutionCompletion, ctx: { isReplan: boolean; keyMap: Map<string, string>; deps: Map<string, string[]>; droppedDeps: string[] }): void {
+    const { isReplan, keyMap, deps } = ctx;
+    const workTasks = plan.tasks;
+    // One observable event for every capability string the planner wrote that no worker can offer.
+    this.normalizeCaps(p.id, task, [...workTasks.flatMap((t) => t.requiredCapabilities), ...plan.customRoles.flatMap((r) => r.requiredCapabilities)]);
+    const caps = (xs: readonly string[]) => normalizeCapabilities(xs).caps;
     for (const r of plan.customRoles) {
       if (!/^[a-z0-9][a-z0-9-]*$/.test(r.id)) continue;
-      this.store.putRole(p.id, r.id, { role: r.role, instructions: r.instructions, skills: r.skills, requiredCapabilities: r.requiredCapabilities, category: "custom", preferredProviders: ["claude-code", "codex"] }, `planner:${task.key}`);
+      this.store.putRole(p.id, r.id, { role: r.role, instructions: r.instructions, skills: r.skills, requiredCapabilities: caps(r.requiredCapabilities), category: "custom", preferredProviders: ["claude-code", "codex"] }, `planner:${task.key}`);
       this.store.addEvent({ projectId: p.id, type: "role.created", level: "decision", message: `Dynamic role created: ${r.role} (${r.id})` });
     }
     if (isReplan) {
-      for (const k of plan.cancelTaskKeys) {
-        const t = existing.find((x) => x.key === k);
-        if (t && !["COMPLETED", "CANCELLED"].includes(t.status)) {
-          this.store.updateTask(t.id, { status: "CANCELLED", blockedReason: `cancelled by replan ${task.key}` });
-          this.store.addEvent({ projectId: p.id, taskId: t.id, type: "task.cancelled", level: "decision", message: `Replan cancelled ${t.key}` });
-        }
-      }
+      // The replan replaces all unfinished work (cancelTaskKeys is obsolete and ignored).
+      const replaced = this.replaceable(this.store.listTasks(p.id), task);
+      for (const t of replaced) this.cancelWithExecution(t, `replaced by ${task.key}`);
+      this.store.addEvent({
+        projectId: p.id,
+        taskId: task.id,
+        type: "plan.replaced",
+        level: "decision",
+        message: `Replan replaced ${replaced.length} open task(s)${replaced.length ? `: ${truncateMiddle(replaced.map((t) => t.key).join(", "), 400)}` : ""}`,
+        data: { replaced: replaced.map((t) => t.key) },
+      });
+      // Like a resume: verification budgets restart from the current cycle for the new work.
+      const pc = this.mustProject(p.id).counters;
+      this.store.updateProject(p.id, { counters: { ...pc, qualityBase: pc.qualityCycles ?? 0, acceptanceBase: pc.acceptanceCycles ?? 0, fingerprints: {} } });
     }
-    const projectCaps = safeArr(this.memory.get(p.id, "capabilities.json")) as string[];
+    if (ctx.droppedDeps.length) {
+      this.store.addEvent({ projectId: p.id, taskId: task.id, type: "plan.dependency", level: "warn", message: `Ignored dependencies on unknown task keys: ${truncateMiddle(ctx.droppedDeps.join(", "), 400)}` });
+    }
+    const projectCaps = this.projectCaps(p.id);
     const created: Task[] = [];
     for (const t of workTasks) {
       const role = t.role.trim().toLowerCase().replace(/\s+/g, "-");
       const isDocs = /doc/.test(role);
+      const key = keyMap.get(t.key)!;
       created.push(
         this.addTask(p, {
-          key: keyMap.get(t.key)!,
+          key,
           type: isDocs ? "docs" : "implement",
           title: t.title,
           description: t.description,
           role,
           acceptanceCriteria: t.acceptanceCriteria,
-          dependencies: t.dependsOn.map(resolveDep).filter((d): d is string => Boolean(d)),
+          dependencies: deps.get(key) ?? [],
           priority: Math.max(1, Math.min(99, t.priority)),
-          requiredCaps: [...new Set([...t.requiredCapabilities, ...projectCaps])].filter(Boolean),
+          requiredCaps: [...new Set([...caps(t.requiredCapabilities), ...projectCaps])],
           complexity: t.complexity,
           skills: t.skills,
         }),
       );
     }
-    const allTasks = this.store.listTasks(p.id);
-    if (!isReplan && !allTasks.some((t) => t.type === "docs")) {
+    const all = this.store.listTasks(p.id);
+    if (!created.some((t) => t.type === "docs") && !all.some((t) => t.type === "docs" && t.status === "COMPLETED")) {
+      let key = "documentation";
+      while (all.some((t) => t.key === key)) key = `${key}-n`;
       created.push(
         this.addTask(p, {
-          key: "documentation",
+          key,
           type: "docs",
           title: "Project documentation",
           description: "Write README.md (overview, requirements, setup, run, test, build, project structure) and any architecture notes, based on the actual code.",
@@ -1201,7 +1383,7 @@ export class Orchestrator {
       description: "Install, compile, build, lint, run unit/integration/e2e tests, capture screenshots, measure performance and audit dependencies on the integration branch.",
       priority: 80,
       cycle,
-      requiredCaps: safeArr(this.memory.get(p.id, "capabilities.json")) as string[],
+      requiredCaps: this.projectCaps(p.id),
     });
     this.store.addEvent({ projectId: p.id, type: "phase.quality", message: `Quality verification cycle ${cycle} started` });
   }
@@ -1265,7 +1447,7 @@ export class Orchestrator {
         role: repairRoleForGate(g.gate, gui),
         priority: 85,
         cycle: q.cycle,
-        requiredCaps: safeArr(this.memory.get(p.id, "capabilities.json")) as string[],
+        requiredCaps: this.projectCaps(p.id),
         input: {
           gate: g.gate,
           failureOutput: g.output || g.summary,
@@ -1362,7 +1544,7 @@ export class Orchestrator {
         role: /test|e2e/i.test(r.title + r.description) ? "qa-engineer" : /ui|page|screen|layout|visual|responsive/i.test(r.title + r.description) ? "frontend-developer" : "backend-developer",
         priority: 85,
         cycle: task.cycle,
-        requiredCaps: safeArr(this.memory.get(p.id, "capabilities.json")) as string[],
+        requiredCaps: this.projectCaps(p.id),
         input: { acceptance: true, criteriaIds: r.criteriaIds },
       }),
     );
@@ -1378,6 +1560,10 @@ export class Orchestrator {
     const p = this.mustProject(task.projectId);
     const cls = c.failureClass ?? "unknown";
     const error = c.error ?? "unknown error";
+    // The execution carries the reason (dashboard, retry prompt's previous failures), also when the
+    // agent run itself succeeded but its result was rejected (no changes, incomplete, invalid output).
+    const fp = ex.status === "failed" && ex.fingerprint ? ex.fingerprint : failureFingerprint(cls, error);
+    this.store.updateExecution(ex.id, { status: "failed", failureClass: cls, error: truncateMiddle(error, 20_000), fingerprint: fp });
 
     // Provider-level failures: route elsewhere / wait, without burning an attempt.
     if (PROVIDER_FAILURES.has(cls) || (cls === "missing_credentials" && ex.provider)) {
@@ -1414,7 +1600,6 @@ export class Orchestrator {
       return;
     }
 
-    const fp = ex.fingerprint ?? failureFingerprint(cls, error);
     const same = fp === task.lastFingerprint;
     const max = Math.min(task.maxAttempts, p.settings.autonomy.maxTaskAttempts);
     if (task.attempts >= max) {
@@ -1438,7 +1623,7 @@ export class Orchestrator {
       taskId: task.id,
       type: "task.retry",
       level: "warn",
-      message: `${task.key} attempt ${task.attempts} failed (${cls}); retry in ${Math.round(delay / 1000)}s${same ? " with a changed strategy (duplicate failure detected)" : ""}`,
+      message: `${task.key} attempt ${task.attempts} failed (${cls}): ${truncateMiddle(error.split("\n")[0], 240)}; retry in ${Math.round(delay / 1000)}s${same ? " with a changed strategy (duplicate failure detected)" : ""}`,
       data: { fingerprint: fp },
     });
   }
@@ -1495,6 +1680,28 @@ export class Orchestrator {
       maxAttempts: p.settings.autonomy.maxTaskAttempts,
       ...t,
     });
+  }
+
+  /** Project-wide capabilities from the architecture (normalised: older projects may have stored prose). */
+  private projectCaps(projectId: string): string[] {
+    return normalizeCapabilities(safeArr(this.memory.get(projectId, "capabilities.json"))).caps;
+  }
+
+  /** Maps agent-written capability requirements to the worker vocabulary; reports what was dropped. */
+  private normalizeCaps(projectId: string, task: Task, requested: readonly string[]): string[] {
+    const { caps, dropped } = normalizeCapabilities(requested);
+    if (dropped.length) {
+      const list = [...new Set(dropped)].map((d) => `"${truncateMiddle(d, 80)}"`).join(", ");
+      this.store.addEvent({
+        projectId,
+        taskId: task.id,
+        type: "capabilities.normalized",
+        level: "warn",
+        message: `${task.key}: ignored capability requirement(s) that are not worker capabilities: ${truncateMiddle(list, 600)}`,
+        data: { kept: caps, dropped },
+      });
+    }
+    return caps;
   }
 
   private promptInputs(p: Project, task: Task) {

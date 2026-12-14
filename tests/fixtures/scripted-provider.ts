@@ -66,7 +66,7 @@ export class ScriptedProvider implements AIProvider {
       st.rateLimitOnce[this.id] = rl.filter((t) => t !== type);
       return { status: "failed", output: null, text: "", sessionId: null, failureClass: "rate_limited", error: "usage limit reached, try again in 30 minutes", retryAfterMs: 30 * 60_000, usage: null, durationMs: 1 };
     }
-    const impl = (summary: string, files: string[]) => ok({ summary, filesChanged: files, testsAdded: files.filter((f) => f.includes("test")), incomplete: [], rootCause: null, notes: "" });
+    const impl = (summary: string, files: string[]) => ok({ summary, filesChanged: files, testsAdded: files.filter((f) => f.includes("test")), incomplete: [], rootCause: null, notes: "", verificationPending: [] });
 
     switch (type) {
       case "analysis":
@@ -122,7 +122,7 @@ export class ScriptedProvider implements AIProvider {
       case "repair": {
         const p = join(req.cwd, "test/extra.test.js");
         if (existsSync(p)) writeFileSync(p, readFileSync(p, "utf8").replace("'a_b'", "'a-b'").replace("underscore separator", "dash separator"));
-        return ok({ summary: "fixed wrong expectation in test/extra.test.js", filesChanged: ["test/extra.test.js"], testsAdded: [], incomplete: [], rootCause: "test expected '_' separator contradicting R1", notes: "" });
+        return ok({ summary: "fixed wrong expectation in test/extra.test.js", filesChanged: ["test/extra.test.js"], testsAdded: [], incomplete: [], rootCause: "test expected '_' separator contradicting R1", notes: "", verificationPending: [] });
       }
       case "review":
       case "security-review":

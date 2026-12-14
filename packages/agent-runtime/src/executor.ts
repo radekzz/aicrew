@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  isStudioVerifiedAdapter,
   truncateMiddle,
   type ArtifactRef,
   type CommandOutcome,
@@ -377,7 +378,7 @@ async function agentTask(lease: LeasedTask, deps: ExecutorDeps): Promise<Complet
     if (m.clean) {
       const sha = await headSha(cwd);
       deps.log("system", "integration branch merged cleanly into the task branch; no agent needed");
-      return { ...base(), summary: "merged cleanly", commit: sha, output: { summary: "Integration branch merged without conflicts", filesChanged: [], testsAdded: [], incomplete: [], rootCause: null, notes: "" } };
+      return { ...base(), summary: "merged cleanly", commit: sha, output: { summary: "Integration branch merged without conflicts", filesChanged: [], testsAdded: [], incomplete: [], rootCause: null, notes: "", verificationPending: [] } };
     }
     deps.log("system", `conflicts: ${m.conflicts.join(", ")}`);
   }
@@ -436,10 +437,23 @@ async function agentTask(lease: LeasedTask, deps: ExecutorDeps): Promise<Complet
       output: { ...report, validationOutput: out },
     });
   }
-  return { ...base(), ...common, output: report, summary: String(report.summary ?? res.text).slice(0, 2000), commit: sha, diffStat: d.stat, gates: validation, commands };
+  const commit = deliveredCommit(sha, d.files, head);
+  return { ...base(), ...common, output: report, summary: String(report.summary ?? res.text).slice(0, 2000), commit, diffStat: d.stat, gates: validation, commands };
 }
 
-/** Independent post-agent validation in the task worktree: install, compile/build, unit tests. */
+/**
+ * The commit a code task delivers: the one made after this turn, or, when this turn changed nothing
+ * (typically a retry), the branch head if earlier attempts left changes on the task branch vs its base.
+ */
+export function deliveredCommit(sha: string | null, changedFiles: string[], head: string | null): string | null {
+  return sha ?? (changedFiles.length ? head : null);
+}
+
+/**
+ * Independent post-agent validation in the task worktree: install, compile/build, unit tests. For
+ * adapters whose tooling cannot run in the agent sandbox (game engines) the agent cannot verify
+ * anything itself, so lint and e2e are run here too when the project defines them.
+ */
 async function quickValidate(lease: LeasedTask, deps: ExecutorDeps, cwd: string, commands: CommandOutcome[], docsOnly: boolean): Promise<GateResult[]> {
   const adapter = await deps.adapters.resolve(cwd, lease.project.adapter);
   const ctx = adapterCtx(lease, deps, cwd, commands, `validate-${lease.task.key}`);
@@ -456,7 +470,16 @@ async function quickValidate(lease: LeasedTask, deps: ExecutorDeps, cwd: string,
     if (tc.status !== "not_applicable") out.push(toGate("compilation", tc));
   }
   out.push(toGate("build", await adapter.build(ctx)));
-  if (!docsOnly) out.push(toGate("unit_tests", await adapter.test(ctx)));
+  if (docsOnly) return out;
+  out.push(toGate("unit_tests", await adapter.test(ctx)));
+  if (isStudioVerifiedAdapter(adapter.id)) {
+    const lint = await adapter.lint(ctx);
+    if (lint.status !== "not_applicable") out.push(toGate("lint", lint));
+    if (adapter.e2e && (caps.commands.e2e || ctx.overrides?.e2e)) {
+      const e2e = await adapter.e2e(ctx);
+      out.push({ ...toGate("e2e_tests", e2e), details: { total: e2e.total, passed: e2e.passed, failed: e2e.failed } });
+    }
+  }
   return out;
 }
 

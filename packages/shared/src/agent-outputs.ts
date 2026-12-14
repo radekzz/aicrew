@@ -107,9 +107,12 @@ export const ImplementationReport = z.strictObject({
   summary: Str,
   filesChanged: StrList,
   testsAdded: StrList,
+  /** Work the agent did not finish. Never checks that only the studio can run (see verificationPending). */
   incomplete: StrList,
   rootCause: z.string().nullable(),
   notes: Str,
+  /** Checks the agent could not run itself (e.g. engine tooling outside its sandbox); the studio runs them. */
+  verificationPending: StrList,
 });
 export type ImplementationReport = z.infer<typeof ImplementationReport>;
 

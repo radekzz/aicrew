@@ -1,4 +1,4 @@
-import { packContext, truncateMiddle, TERMINAL_TASK_STATUSES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
+import { isStudioVerifiedAdapter, packContext, truncateMiddle, TERMINAL_TASK_STATUSES, WORKER_CAPABILITIES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
 import type { CriterionRow, FindingRow, Project, Task } from "@aicrew/persistence";
 import type { Skill } from "@aicrew/skills-engine";
 import { UNTRUSTED_CONTENT_NOTICE, untrusted } from "@aicrew/security";
@@ -59,18 +59,59 @@ export interface PromptInputs {
   lessons: string[];
 }
 
-/** Implement/docs tasks that are still open; a replan's new tasks share the `maxTasks` budget with them. */
-export function countOpenPlannedTasks(tasks: Task[]): number {
-  return tasks.filter((t) => (t.type === "implement" || t.type === "docs") && !TERMINAL_TASK_STATUSES.includes(t.status)).length;
+/**
+ * A planning task revises an existing plan only when it is marked as a replan AND some plan was
+ * already applied. A Replan of a project whose first plan never completed is an initial plan.
+ */
+export function isEffectiveReplan(task: Task, tasks: Task[]): boolean {
+  return Boolean(task.input.replan) && tasks.some((t) => t.type === "planning" && t.status === "COMPLETED" && t.id !== task.id);
 }
 
-function taskLimitText(project: Project, tasks: Task[], isReplan: boolean): string {
+/**
+ * Unfinished tasks a replan KEEPS: work approved by review that is waiting for or in integration
+ * (status TESTING; its merge may already have happened) and its live helper tasks (integrate, conflict).
+ * They finish normally; a replan must neither cancel nor redo them.
+ */
+export function keptOnReplan(tasks: Task[]): Task[] {
+  const targets = new Set(tasks.filter((t) => ["implement", "docs", "repair"].includes(t.type) && t.status === "TESTING").map((t) => t.id));
+  return tasks.filter((t) => targets.has(t.id) || (!TERMINAL_TASK_STATUSES.includes(t.status) && targets.has(String(t.input.targetTaskId ?? ""))));
+}
+
+/** Ids of the kept work tasks themselves (not their integrate/conflict helpers). */
+export function keptTargetIds(tasks: Task[]): string[] {
+  return keptOnReplan(tasks)
+    .filter((t) => t.type !== "integrate" && t.type !== "conflict")
+    .map((t) => t.id);
+}
+
+/**
+ * The kept set of a replan. Once the planner has been shown its kept list, the target ids are frozen
+ * in the replan task's input (`keptTargets`): those targets and every task working on them (review,
+ * repair, conflict, integrate; whatever their status) stay, even if the chain moved on meanwhile
+ * (e.g. a merge conflict sent the target back to review). Without a frozen list: the live kept set.
+ */
+export function keptChain(tasks: Task[], replanTask: Task | null): Task[] {
+  const frozen = replanTask && Array.isArray(replanTask.input.keptTargets) ? new Set(replanTask.input.keptTargets as string[]) : null;
+  if (!frozen) return keptOnReplan(tasks);
+  return tasks.filter((t) => frozen.has(t.id) || frozen.has(String(t.input.targetTaskId ?? "")));
+}
+
+function taskLimitText(project: Project, isReplan: boolean, tasks: Task[], replanTask: Task): string {
   const max = project.settings.autonomy.maxTasks;
-  if (!isReplan) return `HARD LIMIT: the plan may contain at most ${max} tasks. A plan with more tasks is rejected; merge related work into fewer, larger tasks.`;
-  const open = countOpenPlannedTasks(tasks);
-  const capacity = max - open;
-  if (capacity <= 0) return `HARD LIMIT: the project limit is ${max} tasks and ${open} implementation/docs tasks are still open, so no new tasks may be added; only cancel obsolete tasks (cancelTaskKeys). Any new task causes rejection.`;
-  return `HARD LIMIT: the project limit is ${max} tasks and ${open} implementation/docs tasks are still open, so this replan may add at most ${capacity} new tasks. Exceeding it causes rejection; merge related work into fewer, larger tasks.`;
+  const limit = `HARD LIMIT: the plan may contain at most ${max} tasks. A plan with more tasks is rejected; merge related work into fewer, larger tasks.`;
+  if (!isReplan) return limit;
+  // Exactly the frozen list the engine will keep (see keptChain).
+  const keptIds = Array.isArray(replanTask.input.keptTargets) ? (replanTask.input.keptTargets as string[]) : keptTargetIds(tasks);
+  const kept = tasks.filter((t) => keptIds.includes(t.id)).map((t) => t.key);
+  return [
+    "REPLAN RULES: when this plan is applied, EVERY unfinished task in the current task graph (open, running, in review or blocked) is cancelled and replaced by the tasks of your plan. COMPLETED tasks stay done, and so do tasks approved by review that are being merged (status TESTING); treat both as finished.",
+    kept.length ? `Kept (approved, being merged; treat as COMPLETED): ${kept.join(", ")}.` : "",
+    "Your plan must therefore contain ALL remaining work, including documentation unless a documentation task is already COMPLETED. Do not plan completed or kept work again and do not reuse their keys; dependencies may point to them.",
+    "cancelTaskKeys is ignored (return an empty list). An empty plan means no work remains besides documentation (a documentation task is added automatically when none is completed).",
+    `${limit} (The limit counts only your new tasks: all unfinished tasks are replaced.)`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 /** Builds the task prompt with context budgeting; only relevant memory is included. */
@@ -145,9 +186,33 @@ export function taskPrompt(inp: PromptInputs): string {
   if (Array.isArray(input.conflicts)) sections.push({ title: "Merge conflicts", priority: 0, content: `Conflicting files:\n${(input.conflicts as string[]).map((c) => `- ${c}`).join("\n")}` });
 
   sections.push({ title: "Runtime context", priority: 0, content: RUNTIME_CONTEXT_MARKER, minChars: RUNTIME_CONTEXT_MARKER.length });
-  const limit = task.type === "planning" ? `\n\n${taskLimitText(project, inp.tasks, Boolean(input.replan))}` : "";
-  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit });
+  const replan = task.type === "planning" && isEffectiveReplan(task, inp.tasks);
+  const initialNote = task.type === "planning" && input.replan && !replan ? "\n\nNo plan has been applied to this project yet: produce the complete initial plan (not a revision)." : "";
+  const limit = task.type === "planning" ? `${initialNote}\n\n${taskLimitText(project, replan, inp.tasks, task)}` : "";
+  const code = ["implement", "docs", "repair", "conflict"].includes(task.type);
+  const reportRule = code
+    ? "\n\nReport fields: `incomplete` lists only work you did NOT finish (it fails the attempt). Checks you could not run yourself go into `verificationPending` instead; the studio runs the project's checks independently after your turn."
+    : "";
+  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit + reportRule + (code ? studioToolingNote(project.adapter) : "") });
   return packContext(sections, CONTEXT_BUDGET);
+}
+
+/** Capabilities are matched exactly against what workers report; prose makes tasks unschedulable. */
+const CAPABILITY_RULE = `requiredCapabilities must contain ONLY tokens from this worker capability vocabulary: ${WORKER_CAPABILITIES.join(", ")}. Use the bare token (e.g. "unity", not "Unity 6000.3 editor at /Applications/..."); put versions, paths and licences in the text instead. Network access, a shell, documentation or image review are NOT capabilities; leave requiredCapabilities empty when no special tool is needed.`;
+
+const TOOL_NAMES: Record<string, string> = { unity: "Unity editor", unreal: "Unreal Editor", blender: "Blender" };
+
+/** Engine projects: the tool cannot start inside the agent's sandbox; the studio runs it instead. */
+export function studioToolingNote(adapter: string | null): string {
+  if (!isStudioVerifiedAdapter(adapter)) return "";
+  const tool = TOOL_NAMES[adapter as string] ?? adapter;
+  return [
+    "",
+    "",
+    `ENGINE TOOLING: the ${tool} cannot run inside your sandbox (its preference, licence and cache folders are read-only there). Do NOT try to start it, and do not work around the sandbox.`,
+    `After your turn the studio itself runs the project's defined install, build, test, lint and e2e commands with the ${tool} outside your sandbox. If any fails, you get its output on the next attempt ("Studio validation of your previous attempt failed") and fix the cause.`,
+    "Write the code, tests and scripts so these commands work; you may run tooling that does not need the engine. List the engine checks you could not run in `verificationPending`, NOT in `incomplete`.",
+  ].join("\n");
 }
 
 function deliverable(task: Task): string {
@@ -155,9 +220,9 @@ function deliverable(task: Task): string {
     case "analysis":
       return "Analyse the assignment (and the existing repository, if any). Produce testable requirements with stable ids (R1, R2, ...) and acceptance criteria (AC1, AC2, ...) covering every must-have requirement, a concise product specification in Markdown, assumptions you made instead of asking the user, risks, and the project type. Keep scope achievable for a complete, high quality first delivery.";
     case "architecture":
-      return "Assess feasibility on the available tooling, choose the stack and adapter (one of: react, nodejs, react-native, python, dotnet, unity, unreal, blender, generic), and write architecture.md. Define NON-INTERACTIVE commands that will exist after scaffolding: install, build, test (unit+integration, must exit), lint, e2e (for web apps use Playwright with a webServer config on 127.0.0.1), preview (dev server printing its URL) and previewUrl if fixed. Record decisions as ADRs. List the skills and worker capabilities required. Time-box feasibility checks to a few quick commands (tool versions, `npm view <pkg> version`); do NOT scaffold or build prototype projects - implementation tasks will do that and the quality gates will verify it.";
+      return `Assess feasibility on the available tooling, choose the stack and adapter (one of: react, nodejs, react-native, python, dotnet, unity, unreal, blender, generic), and write architecture.md. Define NON-INTERACTIVE commands that will exist after scaffolding: install, build, test (unit+integration, must exit), lint, e2e (for web apps use Playwright with a webServer config on 127.0.0.1), preview (dev server printing its URL) and previewUrl if fixed. Record decisions as ADRs. List the skills and worker capabilities required. ${CAPABILITY_RULE} Time-box feasibility checks to a few quick commands (tool versions, \`npm view <pkg> version\`); do NOT scaffold or build prototype projects - implementation tasks will do that and the quality gates will verify it.`;
     case "planning":
-      return "Produce the implementation task graph (DAG). Task keys must be short kebab-case ids, dependencies refer to keys, and every task has concrete acceptance criteria. The first task scaffolds the project so that every defined command works (including a first passing test). Include automated tests within feature tasks, an e2e task for critical user flows when there is a GUI, and a final documentation task (README with setup/run/test instructions). When replanning, keep completed work, list obsolete keys in cancelTaskKeys and add only what is needed.";
+      return `Produce the implementation task graph (DAG). Task keys must be unique short kebab-case ids; dependencies may refer only to keys in your plan or to keys of COMPLETED tasks; every task has concrete acceptance criteria. The first task scaffolds the project so that every defined command works (including a first passing test). Include automated tests within feature tasks, an e2e task for critical user flows when there is a GUI, and a final documentation task (README with setup/run/test instructions). ${CAPABILITY_RULE} The same applies to customRoles.`;
     case "implement":
     case "docs":
       return "Implement the task completely in the working directory, including automated tests for the behaviour you add. Make sure install/build/tests pass by running them. Then return the implementation report (summary, files changed, tests added, anything incomplete).";

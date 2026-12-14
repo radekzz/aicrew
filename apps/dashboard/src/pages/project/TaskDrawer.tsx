@@ -13,7 +13,8 @@ export function TaskActions({ task, size = "xs" }: { task: Task; size?: "xs" | "
   const key = [["project", task.projectId]];
   const retry = useAction({ fn: () => api.post(`/api/tasks/${task.id}/retry`), success: `${task.key} re-queued`, invalidate: key });
   const cancel = useAction({ fn: () => api.post(`/api/tasks/${task.id}/cancel`), success: `${task.key} cancelled`, invalidate: key });
-  const canRetry = ["BLOCKED", "FAILED", "CANCELLED"].includes(task.status);
+  // A planning task superseded by a replan can never apply its plan; the API refuses to retry it.
+  const canRetry = ["BLOCKED", "FAILED", "CANCELLED"].includes(task.status) && !(task.type === "planning" && task.input?.supersededBy);
   const canCancel = !["COMPLETED", "CANCELLED", "BLOCKED"].includes(task.status);
   if (!canRetry && !canCancel) return null;
   return (

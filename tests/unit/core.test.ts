@@ -2,10 +2,11 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { backoffMs, extractJsonObject, failureFingerprint, packContext, redact, PlanOutput, slugify } from "@aicrew/shared";
+import { backoffMs, extractJsonObject, failureFingerprint, normalizeCapabilities, normalizeCapability, packContext, redact, PlanOutput, slugify, WORKER_CAPABILITIES } from "@aicrew/shared";
 import { classifyProviderError, PROVIDER_LEVEL_FAILURES } from "@aicrew/provider-sdk";
 import { evaluateGates, routeProvider, withinSchedule, type RouteInput } from "@aicrew/orchestrator";
 import { Store } from "@aicrew/persistence";
+import { deliveredCommit } from "@aicrew/agent-runtime";
 
 describe("failure fingerprinting", () => {
   it("ignores volatile details (paths, numbers, durations, timestamps)", () => {
@@ -295,26 +296,145 @@ describe("read-deny list has no silent caps", () => {
 });
 
 describe("planning prompt task limit", () => {
-  it("states maxTasks for an initial plan and the remaining capacity for a replan", async () => {
+  it("states maxTasks for every plan and the replace semantics for a replan", async () => {
     const { ProjectSettings } = await import("@aicrew/shared");
     const { taskPrompt } = await import("@aicrew/orchestrator");
     type Inputs = Parameters<typeof taskPrompt>[0];
     const settings = ProjectSettings.parse({ autonomy: { maxTasks: 10 } });
     const project = { name: "p", repoOrigin: "new", adapter: null, assignment: "Build an app", settings } as unknown as Inputs["project"];
     const mk = (key: string, type: string, status: string, input: Record<string, unknown> = {}) =>
-      ({ key, type, status, input, title: key, description: "", role: null, acceptanceCriteria: [], dependencies: [], blockedReason: null }) as unknown as Inputs["task"];
+      ({ id: key, key, type, status, input, title: key, description: "", role: null, acceptanceCriteria: [], dependencies: [], blockedReason: null }) as unknown as Inputs["task"];
     const base = { project, docs: {}, criteria: [], previousFailures: [], references: [], lessons: [] };
 
     const initial = taskPrompt({ ...base, task: mk("plan", "planning", "RUNNING"), tasks: [] });
     expect(initial).toContain("at most 10 tasks");
 
-    const existing = [mk("a", "implement", "COMPLETED"), mk("b", "implement", "READY"), mk("c", "docs", "QUEUED"), mk("d", "implement", "BLOCKED"), mk("e", "review", "READY")];
-    const replan = taskPrompt({ ...base, task: mk("replan-1", "planning", "RUNNING", { replan: true }), tasks: existing });
-    expect(replan).toContain("2 implementation/docs tasks are still open");
-    expect(replan).toContain("at most 8 new tasks");
+    // A Replan before any plan completed is an initial plan: full limit and initial-plan wording.
+    const firstReplan = taskPrompt({ ...base, task: mk("replan-1", "planning", "RUNNING", { replan: true }), tasks: [mk("planning", "planning", "CANCELLED")] });
+    expect(firstReplan).toContain("at most 10 tasks");
+    expect(firstReplan).toContain("produce the complete initial plan");
 
-    const full = Array.from({ length: 10 }, (_, i) => mk(`t${i}`, "implement", "READY"));
-    const none = taskPrompt({ ...base, task: mk("replan-2", "planning", "RUNNING", { replan: true }), tasks: full });
-    expect(none).toContain("no new tasks may be added");
+    const plan = mk("planning", "planning", "COMPLETED");
+    const existing = [plan, mk("a", "implement", "COMPLETED"), mk("b", "implement", "READY"), mk("c", "docs", "QUEUED"), mk("d", "implement", "BLOCKED"), mk("e", "review", "READY")];
+    const replan = taskPrompt({ ...base, task: mk("replan-1", "planning", "RUNNING", { replan: true }), tasks: existing });
+    // A true replan replaces every unfinished task: full limit, replace semantics, cancelTaskKeys ignored.
+    expect(replan).toContain("REPLAN RULES");
+    expect(replan).toContain("is cancelled and replaced by the tasks of your plan");
+    expect(replan).toContain("do not reuse their keys");
+    expect(replan).toContain("cancelTaskKeys is ignored");
+    expect(replan).toContain("at most 10 tasks");
+    expect(replan).not.toContain("complete initial plan");
+    expect(initial).not.toContain("REPLAN RULES");
+    // Approved work being merged is listed as kept.
+    const merging = taskPrompt({ ...base, task: mk("replan-1", "planning", "RUNNING", { replan: true }), tasks: [...existing, mk("feat", "implement", "TESTING")] });
+    expect(merging).toContain("Kept (approved, being merged; treat as COMPLETED): feat.");
+    expect(replan).not.toContain("Kept (approved");
+  });
+});
+
+describe("capability normalisation", () => {
+  it("keeps vocabulary tokens (case-insensitive) and maps common aliases", () => {
+    for (const c of WORKER_CAPABILITIES) expect(normalizeCapability(c.toUpperCase())).toBe(c);
+    const cases: Record<string, string> = {
+      "unity-editor": "unity",
+      "Unity Editor": "unity",
+      unity6: "unity",
+      "Unreal Engine 5": "unreal",
+      ue5: "unreal",
+      node: "nodejs",
+      "Node.js 20": "nodejs",
+      npm: "nodejs",
+      ".NET 8 SDK": "dotnet",
+      dotnet_sdk: "dotnet",
+      android: "android-sdk",
+      "Android SDK with platform-tools": "android-sdk",
+      "iOS Simulator": "ios-simulator",
+      "Xcode 16 with command line tools": "xcode",
+      "python3.12": "python",
+      macOS: "macos",
+      "unity@6000.3.29f1": "unity",
+      "unity-6000.3.29f1": "unity",
+      "Unity\u200B Editor": "unity",
+      "\uFF35nity": "unity", // fullwidth U, NFKC-normalised
+      go: "go",
+      golang: "go",
+      linux: "linux",
+      "Mac OS": "macos",
+    };
+    for (const [input, out] of Object.entries(cases)) expect(normalizeCapability(input), input).toBe(out);
+  });
+
+  it("maps prose that starts with a tool and drops everything else", () => {
+    const { caps, dropped } = normalizeCapabilities([
+      "Unity 6000.3.29f1 editor at /Applications/Unity/Hub/Editor/6000.3.29f1 with a valid licence, run in batch mode",
+      "Network access to packages.unity.com",
+      "shell",
+      "bash",
+      "network-download",
+      "image-review",
+      "documentation",
+      "Requires macOS modules for the build",
+      "constructor",
+      "unity",
+      "",
+    ]);
+    expect(caps).toEqual(["unity"]);
+    expect(dropped).toEqual(["Network access to packages.unity.com", "shell", "bash", "network-download", "image-review", "documentation", "Requires macOS modules for the build", "constructor"]);
+    expect(normalizeCapabilities(null)).toEqual({ caps: [], dropped: [] });
+  });
+
+  it("never derives alternatives, optional tools, operating systems or short words from prose", () => {
+    for (const input of [
+      "Linux or macOS",
+      "macOS or Linux",
+      "Windows (optional, for builds)",
+      "Docker (optional)",
+      "Docker if available",
+      "Either Xcode or Android SDK",
+      "Playwright (recommended)",
+      "macOS/Linux",
+      "iOS/Android simulator",
+      "Go to the Unity hub",
+      "Linux build machine",
+      "macOS with Xcode installed",
+      "Windows 11 host",
+    ])
+      expect(normalizeCapability(input), input).toBeNull();
+    // Paths later in a sentence do not disqualify a clear tool requirement.
+    expect(normalizeCapability("Unity 6000.3.29f1 editor at /Applications/Unity/Hub/Editor/6000.3.29f1")).toBe("unity");
+  });
+
+  it("drops conflicting operating systems (one worker cannot be both)", () => {
+    expect(normalizeCapabilities(["linux", "macos", "unity"])).toEqual({ caps: ["unity"], dropped: ["linux", "macos"] });
+    expect(normalizeCapabilities(["windows", "windows-build", "unity"]).caps).toEqual(["windows", "windows-build", "unity"]);
+    expect(normalizeCapabilities(["macos", "xcode"]).caps).toEqual(["macos", "xcode"]);
+  });
+});
+
+describe("engine projects: the studio runs the tooling", () => {
+  it("tells code agents of engine projects not to start the editor and where to list studio-run checks", async () => {
+    const { ProjectSettings } = await import("@aicrew/shared");
+    const { taskPrompt } = await import("@aicrew/orchestrator");
+    type Inputs = Parameters<typeof taskPrompt>[0];
+    const settings = ProjectSettings.parse({});
+    const project = (adapter: string) => ({ name: "p", repoOrigin: "new", adapter, assignment: "Build a game", settings }) as unknown as Inputs["project"];
+    const task = (type: string) => ({ id: "t", key: "scaffold", type, status: "RUNNING", input: {}, title: "Scaffold", description: "", role: null, acceptanceCriteria: [], dependencies: [], blockedReason: null }) as unknown as Inputs["task"];
+    const base = { docs: {}, criteria: [], previousFailures: [], references: [], lessons: [], tasks: [] };
+    const unity = taskPrompt({ ...base, project: project("unity"), task: task("implement") });
+    expect(unity).toContain("ENGINE TOOLING: the Unity editor cannot run inside your sandbox");
+    expect(unity).toContain("Do NOT try to start it");
+    expect(unity).toContain("`verificationPending`, NOT in `incomplete`");
+    expect(taskPrompt({ ...base, project: project("unreal"), task: task("repair") })).toContain("Unreal Editor cannot run");
+    const node = taskPrompt({ ...base, project: project("nodejs"), task: task("implement") });
+    expect(node).not.toContain("ENGINE TOOLING");
+    expect(node).toContain("`incomplete` lists only work you did NOT finish");
+    // Not for non-code tasks.
+    expect(taskPrompt({ ...base, project: project("unity"), task: task("review") })).not.toContain("ENGINE TOOLING");
+  });
+
+  it("a retry without new changes still delivers the commits earlier attempts left on the task branch", () => {
+    expect(deliveredCommit("new", ["a.cs"], "head")).toBe("new");
+    expect(deliveredCommit(null, ["a.cs"], "head")).toBe("head");
+    expect(deliveredCommit(null, [], "head")).toBeNull();
   });
 });

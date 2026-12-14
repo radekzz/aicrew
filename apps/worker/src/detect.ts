@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, statfsSync } from "node:fs";
 import { cpus, freemem, homedir, loadavg, platform, totalmem } from "node:os";
 import { join } from "node:path";
-import type { WorkerResources } from "@aicrew/shared";
+import type { WorkerCapability, WorkerResources } from "@aicrew/shared";
 
 function has(cmd: string, args = ["--version"]): boolean {
   try {
@@ -13,10 +13,10 @@ function has(cmd: string, args = ["--version"]): boolean {
   }
 }
 
-/** Discovers the tools this worker can offer (capability-based scheduling). */
+/** Discovers the tools this worker can offer (capability-based scheduling; tokens from WORKER_CAPABILITIES). */
 export async function detectCapabilities(): Promise<string[]> {
   const os = platform();
-  const caps = new Set<string>(["git"]);
+  const caps = new Set<WorkerCapability>(["git"]);
   caps.add(os === "darwin" ? "macos" : os === "win32" ? "windows" : "linux");
   if (os === "win32") caps.add("windows-build");
   caps.add("nodejs");

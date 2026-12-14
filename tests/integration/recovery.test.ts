@@ -341,3 +341,437 @@ describe("workflow progression never stalls (review regressions)", () => {
     expect(store.getProject(p.id)!.status).toBe("completed");
   });
 });
+
+describe("one plan per project and capability normalisation", () => {
+  const planTask = (key: string, caps: string[] = []) => ({ key, title: key, description: "", role: "backend-developer", acceptanceCriteria: [], dependsOn: [] as string[], priority: 50, requiredCapabilities: caps, complexity: "standard", skills: [] });
+  const plan = (...tasks: ReturnType<typeof planTask>[]) => ({ tasks, customRoles: [], cancelTaskKeys: [], notes: "" });
+
+  function inPlanning() {
+    orch.registerWorker(worker("w", ["git", "nodejs", "unity"]));
+    const p = newProject();
+    for (const t of store.listTasks(p.id)) store.updateTask(t.id, { status: "COMPLETED" });
+    store.updateProject(p.id, { phase: "PLANNING", homeWorkerId: "w" });
+    orch.addTask(store.getProject(p.id)!, { key: "planning", type: "planning", title: "plan" });
+    orch.advance(p.id);
+    return p;
+  }
+  const leaseAll = () => {
+    for (const t of store.listTasks(store.listProjects()[0].id)) if (t.notBefore) store.updateTask(t.id, { notBefore: 0 });
+    return orch.lease("w", 4);
+  };
+  const liveWork = (projectId: string) =>
+    store.listTasks(projectId).filter((t) => (t.type === "implement" || t.type === "docs") && t.status !== "CANCELLED" && t.status !== "COMPLETED").map((t) => t.key).sort();
+  const workKeys = (projectId: string) => store.listTasks(projectId).filter((t) => t.type === "implement" || t.type === "docs").map((t) => t.key).sort();
+
+  it("a replan supersedes a leased original plan; its late result, a retry or a re-queue never applies a second plan", () => {
+    const p = inPlanning();
+    const [orig] = leaseAll();
+    expect(orig.task.key).toBe("planning");
+
+    orch.replanProject(p.id, "raised maxTasks");
+    const superseded = store.getTaskByKey(p.id, "planning")!;
+    expect(superseded.status).toBe("CANCELLED");
+    expect(superseded.input.supersededBy).toBe("replan-1");
+    expect(superseded.leaseExecutionId).toBeNull();
+    expect(orch.pendingCancellations()).toContain(orig.executionId);
+    // The running execution is told to stop and its late result is ignored.
+    const hb = orch.heartbeat({ workerId: "w", resources: worker("w", []).resources!, runningExecutions: [orig.executionId], draining: false });
+    expect(hb.cancel).toContain(orig.executionId);
+    orch.complete(orig.executionId, completion(orig.leaseToken, plan(planTask("scaffold"), planTask("game"))));
+    expect(workKeys(p.id)).toEqual([]);
+
+    // A manual retry of the superseded plan is refused (no wasted agent session).
+    expect(() => orch.retryTask(superseded.id)).toThrow(/superseded by replan-1/);
+    try {
+      orch.retryTask(superseded.id);
+    } catch (e) {
+      expect((e as { statusCode?: number }).statusCode).toBe(409);
+    }
+
+    // Even if it runs anyway (e.g. re-queued from a database written before this fix), only the replan applies.
+    store.updateTask(superseded.id, { status: "READY" });
+    const leases = leaseAll();
+    const replan = leases.find((l) => l.task.key === "replan-1")!;
+    const again = leases.find((l) => l.task.key === "planning")!;
+    expect(replan && again).toBeTruthy();
+    orch.complete(replan.executionId, completion(replan.leaseToken, plan(planTask("scaffold"), planTask("game"))));
+    // No plan had ever completed, so replan-1 is the initial plan: the documentation task is added.
+    expect(workKeys(p.id)).toEqual(["documentation", "game", "scaffold"]);
+    orch.complete(again.executionId, completion(again.leaseToken, plan(planTask("scaffold"), planTask("game"), planTask("docs"))));
+    expect(workKeys(p.id)).toEqual(["documentation", "game", "scaffold"]);
+    const ignored = store.getTaskByKey(p.id, "planning")!;
+    expect(ignored.status).toBe("CANCELLED");
+    expect(store.listEvents(p.id).some((e) => e.type === "plan.superseded")).toBe(true);
+    expect(store.listEvents(p.id).some((e) => e.type === "task.retry" && e.taskId === ignored.id)).toBe(false);
+    expect(store.getProject(p.id)!.status).toBe("running");
+    expect(store.getProject(p.id)!.phase).toBe("IMPLEMENTATION");
+  });
+
+  it("a replan before any plan completed is an initial plan; a true replan keeps revision semantics", () => {
+    const p = inPlanning();
+    store.updateTask(store.getTaskByKey(p.id, "planning")!.id, { status: "BLOCKED", blockedReason: "plan too large" });
+    orch.replanProject(p.id, "raised maxTasks");
+    expect(store.getProject(p.id)!.status).toBe("running");
+    // Empty plan: rejected like any initial plan (retry, nothing created).
+    let [l] = leaseAll();
+    expect(l.task.key).toBe("replan-1");
+    orch.complete(l.executionId, completion(l.leaseToken, plan()));
+    expect(store.getTaskByKey(p.id, "replan-1")!.status).toBe("RETRYING");
+    [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("scaffold"))));
+    expect(workKeys(p.id)).toEqual(["documentation", "scaffold"]);
+
+    // A true replan (a plan already completed) may be empty: open work is replaced, documentation is still guaranteed.
+    const replan2 = orch.replanProject(p.id, "revise");
+    l = leaseAll().find((x) => x.task.key === replan2.key)!;
+    orch.complete(l.executionId, completion(l.leaseToken, plan()));
+    expect(store.getTaskByKey(p.id, replan2.key)!.status).toBe("COMPLETED");
+    expect(liveWork(p.id)).toEqual(["documentation-n"]);
+  });
+
+  it("a replan replaces all unfinished work: open and running tasks are cancelled, completed work stays, no duplicates", () => {
+    const p = inPlanning();
+    orch.setWorkerLimit("w", 4);
+    let [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("scaffold"), { ...planTask("game"), dependsOn: ["scaffold"] }, planTask("audio"))));
+    expect(liveWork(p.id)).toEqual(["audio", "documentation", "game", "scaffold"]);
+    // scaffold completed, audio running (leased), game + documentation open.
+    const scaffold = store.getTaskByKey(p.id, "scaffold")!;
+    store.updateTask(scaffold.id, { status: "COMPLETED" });
+    orch.advance(p.id);
+    const audio = leaseAll().find((x) => x.task.key === "audio")!;
+    expect(audio).toBeTruthy();
+
+    orch.replanProject(p.id, "new direction");
+    // While planning is live, no other work of the project is leased.
+    const held = leaseAll();
+    expect(held.map((x) => x.task.key)).toEqual(["replan-1"]);
+    orch.complete(
+      held[0].executionId,
+      completion(held[0].leaseToken, plan({ ...planTask("game"), dependsOn: ["scaffold"] }, { ...planTask("music"), dependsOn: ["game"] }, { ...planTask("docs"), role: "documentation-engineer" })),
+    );
+
+    const byKey = (k: string) => store.getTaskByKey(p.id, k)!;
+    expect(byKey("scaffold").status).toBe("COMPLETED");
+    for (const k of ["audio", "game", "documentation"]) {
+      expect(byKey(k).status, k).toBe("CANCELLED");
+      expect(byKey(k).blockedReason).toMatch(/replaced by replan-1/);
+    }
+    // The running execution is stopped.
+    expect(orch.pendingCancellations()).toContain(audio.executionId);
+    expect(store.getExecution(audio.executionId)!.status).toBe("cancelled");
+    const hb = orch.heartbeat({ workerId: "w", resources: worker("w", []).resources!, runningExecutions: [audio.executionId], draining: false });
+    expect(hb.cancel).toContain(audio.executionId);
+    expect(orch.complete(audio.executionId, completion(audio.leaseToken, {})).reason).toMatch(/duplicate/);
+
+    // New work: reused keys of replaced tasks get a distinct key, the completed dependency is kept.
+    expect(liveWork(p.id)).toEqual(["docs", "game-n", "music"]);
+    expect(byKey("game-n").dependencies).toEqual(["scaffold"]);
+    expect(byKey("music").dependencies).toEqual(["game-n"]);
+    // Running audio + game were stopped when the replan was requested (freeing slots), documentation when it applied.
+    const replacedEvents = store.listEvents(p.id).filter((e) => e.type === "plan.replaced").map((e) => e.message);
+    expect(replacedEvents).toEqual([expect.stringMatching(/^Replan replaced 1 open task\(s\): documentation/), expect.stringMatching(/^Replan requested: stopped 2 running task\(s\)/)]);
+    expect(store.getProject(p.id)!.phase).toBe("IMPLEMENTATION");
+    // The project progresses: new work is leased again.
+    orch.advance(p.id);
+    expect(leaseAll().map((x) => x.task.key)).toContain("game-n");
+  });
+
+  it("work is held only while a planning task is live; a blocked or cancelled plan releases the hold", () => {
+    const p = inPlanning();
+    const planning = store.getTaskByKey(p.id, "planning")!;
+    store.createTask({ projectId: p.id, key: "extra", type: "implement", title: "extra", status: "READY", role: "backend-developer" });
+    expect(leaseAll().map((x) => x.task.key)).toEqual(["planning"]); // planning itself stays leasable
+    for (const status of ["BLOCKED", "CANCELLED"] as const) {
+      store.updateTask(planning.id, { status, leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+      const extra = store.getTaskByKey(p.id, "extra")!;
+      store.updateTask(extra.id, { status: "READY", leaseExecutionId: null, leaseToken: null, leaseExpiresAt: null, leaseWorkerId: null });
+      expect(orch.lease("w", 4).map((x) => x.task.key), status).toEqual(["extra"]);
+    }
+  });
+
+  it("a replan keeps approved work that is being merged; its integration still runs while planning is live", () => {
+    const p = inPlanning();
+    let [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("feat"), planTask("other"))));
+    // feat: review approved, waiting for integration (TESTING) with its integrate task queued.
+    const feat = store.getTaskByKey(p.id, "feat")!;
+    store.updateTask(feat.id, { status: "TESTING" });
+    orch.addTask(store.getProject(p.id)!, { key: "feat-int1", type: "integrate", title: "Integrate feat", priority: 80, input: { targetTaskId: feat.id, worktreeKey: "feat" } });
+    store.updateProject(p.id, { counters: { ...store.getProject(p.id)!.counters, qualityCycles: 3, acceptanceCycles: 2 } });
+
+    const replan = orch.replanProject(p.id, "change");
+    // Hold: only the planner and the kept integration may run.
+    const leased = leaseAll();
+    expect(leased.map((x) => x.task.key).sort()).toEqual(["feat-int1", "replan-1"]);
+    const integ = leased.find((x) => x.task.key === "feat-int1")!;
+    l = leased.find((x) => x.task.key === "replan-1")!;
+
+    // Kept work cannot be planned again under its key...
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("feat"))));
+    expect(store.listExecutions({ taskId: replan.id, limit: 1 })[0].error).toMatch(/already used by COMPLETED \(or approved and merging\)/);
+    // ...but new work may depend on it; a dependency on a key that never existed is dropped with a warning.
+    store.updateTask(replan.id, { notBefore: 0 });
+    l = leaseAll().find((x) => x.task.key === "replan-1")!;
+    orch.complete(l.executionId, completion(l.leaseToken, plan({ ...planTask("level"), dependsOn: ["feat", "typo-key"] })));
+    expect(store.getTaskByKey(p.id, "replan-1")!.status).toBe("COMPLETED");
+    expect(store.getTaskByKey(p.id, "level")!.dependencies).toEqual(["feat"]);
+    expect(store.listEvents(p.id).find((e) => e.type === "plan.dependency")!.message).toContain("level -> typo-key");
+    expect(store.getTaskByKey(p.id, "other")!.status).toBe("CANCELLED");
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("TESTING");
+    expect(store.getTaskByKey(p.id, "feat-int1")!.leaseExecutionId).toBe(integ.executionId);
+    // Verification budgets restart from the current cycle, like a resume.
+    const counters = store.getProject(p.id)!.counters;
+    expect([counters.qualityBase, counters.acceptanceBase]).toEqual([3, 2]);
+
+    // The kept integration finishes normally: no duplicate of feat is ever planned.
+    orch.complete(integ.executionId, completion(integ.leaseToken, { status: "merged", sha: "abc123" }));
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("COMPLETED");
+    orch.advance(p.id);
+    expect(store.getTaskByKey(p.id, "level")!.status).toBe("READY");
+  });
+
+  /** feat approved and waiting for integration (TESTING) with feat-int1 queued, then a replan is requested and leased. */
+  function keptSetup() {
+    const p = inPlanning();
+    orch.setWorkerLimit("w", 4);
+    const [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("feat"), planTask("other"))));
+    const feat = store.getTaskByKey(p.id, "feat")!;
+    store.updateTask(feat.id, { status: "TESTING" });
+    orch.addTask(store.getProject(p.id)!, { key: "feat-int1", type: "integrate", title: "Integrate feat", priority: 80, input: { targetTaskId: feat.id, worktreeKey: "feat" } });
+    orch.replanProject(p.id, "change");
+    const leased = leaseAll();
+    expect(leased.map((x) => x.task.key).sort()).toEqual(["feat-int1", "replan-1"]);
+    // The kept list shown to the planner is frozen into the replan task.
+    expect(store.getTaskByKey(p.id, "replan-1")!.input.keptTargets).toEqual([feat.id]);
+    return { p, feat, integ: leased.find((x) => x.task.key === "feat-int1")!, replan: leased.find((x) => x.task.key === "replan-1")! };
+  }
+  const leaseKey2 = (key: string) => {
+    for (const t of store.listTasks(store.listProjects()[0].id)) if (t.notBefore) store.updateTask(t.id, { notBefore: 0 });
+    orch.advance(store.listProjects()[0].id);
+    const l = orch.lease("w", 4).find((x) => x.task.key === key);
+    expect(l, `lease ${key}`).toBeTruthy();
+    return l!;
+  };
+
+  it("a kept target whose merge conflicts during planning is still kept; dependants wait until it is completed", () => {
+    const setup = keptSetup();
+    const { p, feat, integ } = setup;
+    let replan = setup.replan;
+    // The integration conflicts; the conflict fix and the re-review run while planning is live.
+    orch.complete(integ.executionId, completion(integ.leaseToken, { status: "conflict", conflicts: ["a.cs"] }));
+    let l = leaseKey2("feat-cf1");
+    orch.complete(l.executionId, completion(l.leaseToken, { summary: "resolved", filesChanged: ["a.cs"], testsAdded: [], incomplete: [], rootCause: null, notes: "" }));
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("REVIEW_REQUIRED");
+    const review = leaseKey2("feat-review1"); // allowed by the lease hold: its target is frozen as kept
+
+    // A failed replan attempt is retried: the kept list it was shown still contains feat (no longer TESTING).
+    orch.complete(replan.executionId, completion(replan.leaseToken, plan(planTask("feat"))));
+    replan = leaseKey2("replan-1");
+    expect(store.getTaskByKey(p.id, "replan-1")!.input.keptTargets).toEqual([feat.id]);
+
+    orch.complete(replan.executionId, completion(replan.leaseToken, plan({ ...planTask("level"), dependsOn: ["feat"] })));
+    expect(store.getTaskByKey(p.id, "replan-1")!.status).toBe("COMPLETED");
+    expect(store.getTaskByKey(p.id, "other")!.status).toBe("CANCELLED");
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("REVIEW_REQUIRED"); // not cancelled
+    expect(store.getTaskByKey(p.id, "feat-review1")!.leaseExecutionId).toBe(review.executionId);
+    orch.advance(p.id);
+    expect(store.getTaskByKey(p.id, "level")!.status).toBe("PENDING"); // waits for feat
+
+    // The chain finishes normally: approve -> integrate -> merged.
+    orch.complete(review.executionId, completion(review.leaseToken, { approve: true, summary: "ok", findings: [] }));
+    expect(store.getTaskByKey(p.id, "level")!.status).toBe("PENDING");
+    l = leaseKey2("feat-int2");
+    orch.complete(l.executionId, completion(l.leaseToken, { status: "merged", sha: "def456" }));
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("COMPLETED");
+    expect(feat.id).toBe(store.getTaskByKey(p.id, "feat")!.id);
+    orch.advance(p.id);
+    expect(store.getTaskByKey(p.id, "level")!.status).toBe("READY");
+  });
+
+  it("a kept target whose integration blocks during planning stays BLOCKED (not cancelled) after the replan", () => {
+    const { p, integ, replan } = keptSetup();
+    let l = integ;
+    for (let i = 0; i < 10 && store.getTaskByKey(p.id, "feat-int1")!.status !== "BLOCKED"; i++) {
+      if (i > 0) l = leaseKey2("feat-int1");
+      orch.complete(l.executionId, { ...completion(l.leaseToken, {}), status: "failed", failureClass: "implementation_bug", error: `merge failed ${i}` });
+    }
+    expect(store.getTaskByKey(p.id, "feat-int1")!.status).toBe("BLOCKED");
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("BLOCKED");
+    orch.complete(replan.executionId, completion(replan.leaseToken, plan({ ...planTask("level"), dependsOn: ["feat"] })));
+    expect(store.getTaskByKey(p.id, "replan-1")!.status).toBe("COMPLETED");
+    expect(store.getTaskByKey(p.id, "feat")!.status).toBe("BLOCKED");
+    expect(store.getTaskByKey(p.id, "feat-int1")!.status).toBe("BLOCKED");
+    expect(store.getTaskByKey(p.id, "other")!.status).toBe("CANCELLED");
+  });
+
+  it("requesting a replan stops replaceable running work at once; a cancelled replan blocks the project with a reason", () => {
+    const p = inPlanning();
+    let [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("a"))));
+    orch.advance(p.id);
+    const running = leaseAll().find((x) => x.task.key === "a")!;
+    const replan = orch.replanProject(p.id, "stop");
+    const a = store.getTaskByKey(p.id, "a")!;
+    expect(a.status).toBe("CANCELLED");
+    expect(a.blockedReason).toMatch(/stopped when the replan was requested/);
+    expect(store.getExecution(running.executionId)!.status).toBe("cancelled");
+    // The late result is ignored and its cancel request is cleaned up.
+    expect(orch.complete(running.executionId, completion(running.leaseToken, {})).reason).toMatch(/duplicate/);
+    expect(orch.pendingCancellations()).not.toContain(running.executionId);
+
+    orch.cancelTask(replan.id);
+    const proj = store.getProject(p.id)!;
+    expect(proj.status).toBe("blocked");
+    expect(proj.blocker).toMatch(/was cancelled and no plan is pending; use Replan/);
+  });
+
+  it("rejects plans that depend on replaced tasks, reuse completed keys or repeat keys (planner retries)", () => {
+    const p = inPlanning();
+    let [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("scaffold"), planTask("game"))));
+    store.updateTask(store.getTaskByKey(p.id, "scaffold")!.id, { status: "COMPLETED" });
+    const replan = orch.replanProject(p.id, "again");
+    const attempt = (out: Record<string, unknown>) => {
+      store.updateTask(replan.id, { status: "READY", notBefore: 0, attempts: 0 });
+      const lease = leaseAll().find((x) => x.task.key === replan.key)!;
+      orch.complete(lease.executionId, completion(lease.leaseToken, out));
+      const t = store.getTaskByKey(p.id, replan.key)!;
+      expect(t.status).toBe("RETRYING");
+      return store.listExecutions({ taskId: replan.id, limit: 1 })[0].error ?? "";
+    };
+    expect(attempt(plan({ ...planTask("level"), dependsOn: ["game"] }))).toMatch(/Invalid dependencies: level -> game/);
+    expect(attempt(plan(planTask("scaffold")))).toMatch(/already used by COMPLETED/);
+    expect(attempt(plan(planTask("level"), planTask("level")))).toMatch(/Duplicate task keys/);
+    expect(attempt(plan({ ...planTask("level"), dependsOn: ["level"] }))).toMatch(/never on itself/);
+    // Nothing was replaced or created by the rejected attempts.
+    expect(store.getTaskByKey(p.id, "game")!.status).not.toBe("CANCELLED");
+    expect(liveWork(p.id)).toEqual(["documentation", "game"]);
+  });
+
+  it("a non-replan plan is not applied when another plan already scheduled work", () => {
+    const p = inPlanning();
+    let [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("scaffold"))));
+    const before = workKeys(p.id);
+    expect(before).toContain("scaffold");
+    store.updateProject(p.id, { phase: "PLANNING" });
+    orch.addTask(store.getProject(p.id)!, { key: "planning-again", type: "planning", title: "plan again", priority: 99 });
+    orch.advance(p.id);
+    l = leaseAll().find((x) => x.task.key === "planning-again")!;
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("scaffold"), planTask("extra"))));
+    expect(workKeys(p.id)).toEqual(before);
+    expect(store.getTaskByKey(p.id, "planning-again")!.status).toBe("CANCELLED");
+    expect(store.getTaskByKey(p.id, "planning-again")!.blockedReason).toMatch(/already has/);
+    // The stale plan was the only planning task: the project continues with the existing work.
+    expect(store.getProject(p.id)!.phase).toBe("IMPLEMENTATION");
+    expect(store.getProject(p.id)!.status).toBe("running");
+  });
+
+  it("plan capabilities are normalised to the worker vocabulary and dropped strings are reported", () => {
+    const p = inPlanning();
+    const [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan(planTask("scaffold", ["unity-editor", "shell", "network-download", "image-review"]))));
+    expect(store.getTaskByKey(p.id, "scaffold")!.requiredCaps).toEqual(["unity"]);
+    const ev = store.listEvents(p.id).filter((e) => e.type === "capabilities.normalized");
+    expect(ev).toHaveLength(1);
+    expect(ev[0].message).toContain("network-download");
+    expect(ev[0].message).not.toContain("unity-editor");
+  });
+
+  it("a stored task whose requiredCaps is prose becomes schedulable on a worker offering the tool", () => {
+    orch.registerWorker(worker("linux", ["git", "nodejs"]));
+    orch.registerWorker(worker("mac", ["git", "nodejs", "unity"]));
+    const p = newProject();
+    store.updateTask(store.getTaskByKey(p.id, "bootstrap")!.id, { status: "CANCELLED" });
+    store.createTask({
+      projectId: p.id,
+      key: "game",
+      type: "implement",
+      title: "game",
+      status: "READY",
+      role: "game-developer",
+      requiredCaps: [
+        "Unity 6000.3.29f1 editor at /Applications/Unity/Hub/Editor/6000.3.29f1 with a valid licence, run in batch mode",
+        "Network access to packages.unity.com and the asset store",
+        "shell",
+      ],
+    });
+    expect(orch.lease("linux", 2)).toEqual([]);
+    const waiting = store.listEvents(p.id).find((e) => e.type === "task.waiting");
+    expect(waiting?.message).toContain("[unity]");
+    expect(orch.lease("mac", 2).map((l) => l.task.key)).toContain("game");
+  });
+});
+
+describe("resume, dependency guard and failure observability", () => {
+  const report = { summary: "done", filesChanged: ["a.cs"], testsAdded: [], incomplete: [], rootCause: null, notes: "" };
+  function implementing() {
+    orch.registerWorker(worker("w", ["git", "nodejs"]));
+    const p = newProject();
+    for (const t of store.listTasks(p.id)) store.updateTask(t.id, { status: "COMPLETED" });
+    store.updateProject(p.id, { phase: "IMPLEMENTATION", homeWorkerId: "w", adapter: "unity" });
+    return store.getProject(p.id)!;
+  }
+
+  it("resuming a blocked project re-queues blocked tasks as PENDING until their dependencies are done", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold" });
+    for (const k of ["spec-import", "core-economy"]) orch.addTask(p, { key: k, type: "implement", title: k, dependencies: ["scaffold"] });
+    for (const t of store.listTasks(p.id)) if (t.type === "implement") store.updateTask(t.id, { status: "BLOCKED", blockedReason: "x" });
+    store.updateProject(p.id, { status: "blocked", blocker: "scaffold blocked" });
+    orch.resumeProject(p.id);
+    expect(store.getTaskByKey(p.id, "scaffold")!.status).toBe("READY");
+    expect(store.getTaskByKey(p.id, "spec-import")!.status).toBe("PENDING");
+    expect(store.getTaskByKey(p.id, "core-economy")!.status).toBe("PENDING");
+    expect(orch.lease("w", 4).map((l) => l.task.key)).toEqual(["scaffold"]);
+  });
+
+  it("never leases a task whose dependencies are not done, even if it is READY", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold", status: "BLOCKED" });
+    orch.addTask(p, { key: "spec-import", type: "implement", title: "spec", dependencies: ["scaffold"], status: "READY" });
+    expect(orch.lease("w", 4).map((l) => l.task.key)).toEqual([]);
+    expect(store.getTaskByKey(p.id, "spec-import")!.status).toBe("PENDING");
+    expect(store.listEvents(p.id).some((e) => e.type === "task.waiting" && e.message.includes("dependencies are not done"))).toBe(true);
+  });
+
+  it("records why a successful agent run was rejected on the execution and shows it to the retry", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold", status: "READY" });
+    const [l] = orch.lease("w", 1);
+    orch.complete(l.executionId, { ...completion(l.leaseToken, { ...report, incomplete: ["lint never run"] }) });
+    const ex = store.getExecution(l.executionId)!;
+    expect(ex.status).toBe("failed");
+    expect(ex.failureClass).toBe("implementation_bug");
+    expect(ex.error).toContain("Implementation reported incomplete items: lint never run");
+    expect(ex.fingerprint).toBeTruthy();
+    expect(store.listEvents(p.id).find((e) => e.type === "task.retry")!.message).toContain("lint never run");
+    // The next attempt's prompt carries the reason.
+    store.updateTask(l.task.id, { notBefore: 0 });
+    const [l2] = orch.lease("w", 1);
+    expect(l2.agent!.prompt).toContain("lint never run");
+    // A provider failure is recorded once (no double recording).
+    orch.complete(l2.executionId, { ...completion(l2.leaseToken, {}), status: "failed", failureClass: "provider_failure", error: "boom" });
+    expect(store.getExecution(l2.executionId)!.error).toBe("boom");
+  });
+
+  it("engine checks the agent could not run are not failures when listed as verificationPending", () => {
+    const p = implementing();
+    orch.addTask(p, { key: "scaffold", type: "implement", title: "Scaffold", status: "READY" });
+    const [l] = orch.lease("w", 1);
+    orch.complete(l.executionId, {
+      ...completion(l.leaseToken, { ...report, verificationPending: ["EditMode tests (Unity editor runs outside the sandbox)"] }),
+      gates: [{ gate: "unit_tests", status: "passed", summary: "18/18" }],
+    });
+    expect(store.getTaskByKey(p.id, "scaffold")!.status).toBe("REVIEW_REQUIRED");
+    expect(store.getExecution(l.executionId)!.status).toBe("succeeded");
+    expect(store.listEvents(p.id).find((e) => e.type === "verification.studio")!.message).toContain("unit_tests:passed");
+    // Outputs that predate the field still parse.
+    orch.addTask(p, { key: "other", type: "implement", title: "Other", status: "READY" });
+    const [l2] = orch.lease("w", 2).filter((x) => x.task.key === "other");
+    orch.complete(l2.executionId, completion(l2.leaseToken, report));
+    expect(store.getTaskByKey(p.id, "other")!.status).toBe("REVIEW_REQUIRED");
+  });
+});

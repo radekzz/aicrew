@@ -30,7 +30,7 @@ Once created, the studio works on its own. It does not ask routine questions: it
 ## 2. What happens
 
 1. **Requirements** - the business analyst writes requirements and measurable acceptance criteria.
-2. **Architecture** - the architect picks the stack, defines install/build/test/preview commands and checks feasibility on the available workers (e.g. Unity installed?).
+2. **Architecture** - the architect picks the stack, defines install/build/test/preview commands and checks feasibility on the available workers (e.g. Unity installed?). For Unity, Unreal and Blender projects the agents never start the editor themselves (it cannot run in their sandbox): the studio runs the build, tests, lint and e2e after every agent turn and sends failures back to the agent.
 3. **Planning** - a task DAG with dependencies, roles and complexity.
 4. **Implementation** - tasks run in parallel (per worker limits) in separate git worktrees. Every change is reviewed by an independent reviewer (another provider when available), repaired if needed and merged into `studio/integration`.
 5. **Quality** - the worker installs, builds and runs tests, launches the app, takes screenshots in three viewports, checks console errors, failed requests, basic accessibility and load performance, audits dependencies and documentation. Security and visual reviewers inspect the evidence. Failed gates become repair tasks.
@@ -61,7 +61,7 @@ The dashboard updates live over a WebSocket.
 
 - **Pause / Resume** - pausing stops leasing new tasks; running agent sessions finish. Resuming a BLOCKED project resets its cycle counters and retries blocked tasks.
 - **Cancel** - cancels all open tasks and running executions.
-- **Replan** - asks the planner to re-plan the remaining work (e.g. after you changed requirements or settings).
+- **Replan** - asks the planner for a new plan of all remaining work (e.g. after you changed requirements or settings). When the new plan is applied, every unfinished task is cancelled (running agents are stopped) and replaced by the new tasks; completed tasks are kept and their keys cannot be reused, and work already approved by review that is being merged also finishes normally. Running tasks that will be replaced are stopped as soon as you request the replan; if the replan then fails or is cancelled, the project blocks with a reason and you can replan again. While planning runs, no other task of the project starts (except the integration of approved work).
 - **Retry task / Cancel task** - per task.
 - **Worker limit** - lower or raise how many agents a worker runs in parallel.
 
