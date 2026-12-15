@@ -50,6 +50,7 @@ import type { Catalog } from "./catalog.ts";
 import { ProjectMemory } from "./memory.ts";
 import { effectiveProviderPrefs, routeProvider, routingContext } from "./routing.ts";
 import { isEffectiveReplan, keptChain, keptOnReplan, keptTargetIds, systemPrompt, taskPrompt } from "./prompts.ts";
+import { compareLeaseRank, criticalPathWeights, RETRY_HOLD_WINDOW_MS } from "./scheduling.ts";
 import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
 import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
 
@@ -128,6 +129,8 @@ export class Orchestrator {
   /** executionId -> reason; delivered to workers via heartbeat responses. */
   private cancelRequests = new Map<string, string>();
   private waitingNotified = new Map<string, number>();
+  private notifyWindowMs = 0;
+  private notifyPrunedAt = 0;
 
   constructor(opts: OrchestratorOptions) {
     this.store = opts.store;
@@ -962,6 +965,29 @@ export class Orchestrator {
     return { cancel, known: true, redetect };
   }
 
+  /** Role, mode, MCP servers and provider route of an agent task on a worker (no side effects). */
+  private routeTask(task: Task, p: Project, worker: Worker, rctx: ReturnType<typeof routingContext>, globalProviders: GlobalProviderSettings) {
+    const role = this.catalog.role(this.store, p.id, task.role ?? DEFAULT_ROLE[task.type] ?? "backend-developer");
+    const mode: "code" | "structured" = CODE_TYPES.includes(task.type) ? "code" : "structured";
+    const avoid = (task.input.implementerProvider as string | undefined) ?? (task.input.avoidProvider as string | undefined) ?? null;
+    const mcpServers = this.mcpFor(p);
+    const route = routeProvider({
+      task,
+      role,
+      mode,
+      worker,
+      ...effectiveProviderPrefs(p.settings, globalProviders),
+      modelOverrides: p.settings.modelOverrides,
+      defaultModels: globalProviders.models,
+      ollamaRoleModels: globalProviders.ollamaRoleModels,
+      needsVision: task.type === "visual-review",
+      needsMcp: mcpServers.length > 0,
+      avoidProvider: avoid,
+      ...rctx,
+    });
+    return { role, mode, mcpServers, route };
+  }
+
   /** Leases up to `slots` tasks compatible with the worker. Atomic per task (CAS on status). */
   lease(workerId: string, slots: number): LeasedTask[] {
     const worker = this.store.getWorker(workerId);
@@ -996,11 +1022,34 @@ export class Orchestrator {
     if (lightFree() <= 0) return [];
 
     const out: LeasedTask[] = [];
+    const tasksOf = (projectId: string): Task[] => {
+      let all = projectTasks.get(projectId);
+      if (!all) projectTasks.set(projectId, (all = this.store.listTasks(projectId)));
+      return all;
+    };
+    // Critical-path aware order (computed once per project and lease call): explicit priority, then the
+    // number of unfinished tasks waiting on the task, then retries before fresh tasks, then age.
+    const weights = new Map<string, Map<string, number>>();
+    const weight = (t: Task): number => {
+      let w = weights.get(t.projectId);
+      if (!w) weights.set(t.projectId, (w = criticalPathWeights(tasksOf(t.projectId))));
+      return w.get(t.id) ?? 0;
+    };
+    const byRank = (a: Task, b: Task): number => compareLeaseRank(a, b, weight);
+    const queued = this.store.listTasksByStatus(["READY", "RETRYING"]);
+    const ready = queued.filter((t) => t.notBefore <= now);
     // Light tasks first (a user input gets a reaction even when heavy work is queued). They cannot
     // starve heavy work: a project has at most one live triage and one live plan at a time.
-    const ready = this.store.listTasksByStatus(["READY", "RETRYING"]).filter((t) => t.notBefore <= now);
-    const candidates = [...ready.filter(isLight), ...ready.filter((t) => !isLight(t))];
+    const candidates = [...ready.filter(isLight).sort(byRank), ...ready.filter((t) => !isLight(t)).sort(byRank)];
     const projects = new Map<string, Project>();
+    const projectOf = (id: string): Project | undefined => {
+      let p = projects.get(id);
+      if (!p) {
+        p = this.store.getProject(id);
+        if (p) projects.set(p.id, p);
+      }
+      return p;
+    };
     const activeByProject = new Map<string, number>();
     // Integrations of one project are serialized (merge queue): the integration head cannot move
     // between the validation of a combined state and its merge. The executor re-checks it anyway.
@@ -1013,41 +1062,63 @@ export class Orchestrator {
     const globalProviders = this.providerSettings();
     /** projectId -> null (no planning live) or the ids still allowed to run (kept, merging work). */
     const holds = new Map<string, Set<string> | null>();
-
-    for (const task of candidates) {
-      if (out.length >= slots || lightFree() <= 0) break;
-      const light = isLight(task);
-      if (!light && heavyFree() <= 0) continue; // only light tasks fit (light slot)
-      let p = projects.get(task.projectId);
-      if (!p) {
-        p = this.store.getProject(task.projectId);
-        if (!p) continue;
-        projects.set(p.id, p);
-      }
-      if (p.status !== "running") continue;
+    /** Admission rules without side effects: true when the task may not start now on this worker. */
+    const notAdmitted = (task: Task, p: Project): boolean => {
+      if (p.status !== "running") return true;
       // Planning is exempt from the per-project limit: replaced work still running must not delay the plan replacing it.
-      if (task.type !== "planning" && (activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) continue;
+      if (task.type !== "planning" && (activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) return true;
       // While a plan is being made, other work waits: a replan would replace it anyway.
       if (task.type !== "planning") {
         if (!holds.has(p.id)) {
-          const all = this.store.listTasks(p.id);
+          const all = tasksOf(p.id);
           const planners = all.filter((t) => t.type === "planning" && PLANNING_LIVE.includes(t.status));
           // Allowed while planning: the live kept set plus every chain frozen into a live replan.
           holds.set(p.id, planners.length ? new Set([...keptOnReplan(all), ...planners.flatMap((r) => keptChain(all, r))].map((t) => t.id)) : null);
         }
         const hold = holds.get(p.id);
-        if (hold && !hold.has(task.id)) continue; // kept integrations still finish while planning runs
+        if (hold && !hold.has(task.id)) return true; // kept integrations still finish while planning runs
       }
       // Workspace affinity: the repo lives on the home worker unless a git remote is configured for sync.
-      if (task.type !== "bootstrap" && p.homeWorkerId && p.homeWorkerId !== workerId && !p.settings.gitRemote) continue;
-      if (task.type === "bootstrap" && p.settings.homeWorkerId && p.settings.homeWorkerId !== workerId) continue;
-      if (["integrate", "quality", "deliver", "preview"].includes(task.type) && p.homeWorkerId && p.homeWorkerId !== workerId) continue;
-      if (task.type === "integrate" && integrating.has(p.id)) continue;
-      // Defensive: never start a task before its dependencies are done (whatever put it in READY).
-      const unmet = task.dependencies.filter((k) => {
-        const d = this.store.getTaskByKey(p!.id, k);
+      if (task.type !== "bootstrap" && p.homeWorkerId && p.homeWorkerId !== workerId && !p.settings.gitRemote) return true;
+      if (task.type === "bootstrap" && p.settings.homeWorkerId && p.settings.homeWorkerId !== workerId) return true;
+      if (["integrate", "quality", "deliver", "preview"].includes(task.type) && p.homeWorkerId && p.homeWorkerId !== workerId) return true;
+      if (task.type === "integrate" && integrating.has(p.id)) return true;
+      return false;
+    };
+    const unmetDeps = (task: Task, p: Project): string[] =>
+      task.dependencies.filter((k) => {
+        const d = this.store.getTaskByKey(p.id, k);
         return d && d.status !== "COMPLETED" && d.status !== "CANCELLED";
       });
+    const excludedHere = (task: Task): boolean => ((task.input.excludeWorkers as string[] | undefined) ?? []).includes(workerId);
+    const missingCaps = (task: Task): string[] => normalizeCapabilities(task.requiredCaps).caps.filter((c) => !worker.capabilities.includes(c));
+
+    // Slot hold for imminent retries: a heavy RETRYING task due within RETRY_HOLD_WINDOW_MS that this
+    // worker could run (same admission, capability and routing checks, provider availability judged at
+    // its due time) keeps a heavy slot and a project slot from lower-ranked work. Longer backoffs (provider
+    // cooldowns, later retries) hold nothing; a hold ends at the retry's due time, when it becomes a normal
+    // candidate (leased or, if it cannot run after all, no longer held), so nothing can wait on it forever.
+    const reserved: Task[] = [];
+    for (const r of queued) {
+      if (r.status !== "RETRYING" || r.notBefore <= now || r.notBefore - now > RETRY_HOLD_WINDOW_MS || isLight(r)) continue;
+      const p = projectOf(r.projectId);
+      if (!p || notAdmitted(r, p) || excludedHere(r) || unmetDeps(r, p).length || this.staleVerifyReason(r, p) || missingCaps(r).length) continue;
+      if (isAgentType(r.type) && !this.routeTask(r, p, worker, { ...rctx, now: r.notBefore }, globalProviders).route) continue;
+      reserved.push(r);
+    }
+    reserved.sort(byRank);
+    /** Held retry id -> the candidates deferred for it in this call (one event per retry, not per candidate). */
+    const deferred = new Map<string, Task[]>();
+
+    for (const task of candidates) {
+      if (out.length >= slots || lightFree() <= 0) break;
+      const light = isLight(task);
+      if (!light && heavyFree() <= 0) continue; // only light tasks fit (light slot)
+      let p = projectOf(task.projectId);
+      if (!p) continue;
+      if (notAdmitted(task, p)) continue;
+      // Defensive: never start a task before its dependencies are done (whatever put it in READY).
+      const unmet = unmetDeps(task, p);
       if (unmet.length) {
         if (this.store.transitionTask(task.id, ["READY", "RETRYING"], { status: "PENDING" })) {
           this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key} was ready but its dependencies are not done (${unmet.join(", ")}); moved back to pending` });
@@ -1059,15 +1130,27 @@ export class Orchestrator {
         this.cancelStaleVerify(task, stale, "being leased");
         continue;
       }
-      const excluded = (task.input.excludeWorkers as string[] | undefined) ?? [];
-      if (excluded.includes(workerId)) continue;
+      if (excludedHere(task)) continue;
       // Normalised at scheduling time too: tasks stored before normalisation existed may carry prose.
-      const missing = normalizeCapabilities(task.requiredCaps).caps.filter((c) => !worker.capabilities.includes(c));
+      const missing = missingCaps(task);
       if (missing.length) {
         this.notifyOnce(`caps:${task.id}:${workerId}`, () =>
           this.store.addEvent({ projectId: p!.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key} needs capabilities [${missing.join(", ")}] not offered by ${workerId}` }),
         );
         continue;
+      }
+      // Slot hold: checked after the admission and side-effect checks above, just before routing.
+      if (!light && reserved.length) {
+        const ahead = reserved.filter((r) => byRank(r, task) < 0);
+        const sameProject = ahead.filter((r) => r.projectId === p!.id).length;
+        const projectFull = task.type !== "planning" && (activeByProject.get(p.id) ?? 0) + sameProject >= p.settings.maxParallelTasks;
+        if (ahead.length && (heavyFree() - ahead.length <= 0 || projectFull)) {
+          const top = ahead[0]; // reserved is sorted by rank: the highest-ranked retry keeping the slot
+          const ls = deferred.get(top.id);
+          if (ls) ls.push(task);
+          else deferred.set(top.id, [task]);
+          continue;
+        }
       }
 
       let agent: LeasedTask["agent"] = null;
@@ -1075,24 +1158,9 @@ export class Orchestrator {
       let model: string | null = null;
       let role: AgentDefinition | null = null;
       if (isAgentType(task.type)) {
-        role = this.catalog.role(this.store, p.id, task.role ?? DEFAULT_ROLE[task.type] ?? "backend-developer");
-        const mode = CODE_TYPES.includes(task.type) ? "code" : "structured";
-        const avoid = (task.input.implementerProvider as string | undefined) ?? (task.input.avoidProvider as string | undefined) ?? null;
-        const mcpServers = this.mcpFor(p);
-        const route = routeProvider({
-          task,
-          role,
-          mode,
-          worker,
-          ...effectiveProviderPrefs(p.settings, globalProviders),
-          modelOverrides: p.settings.modelOverrides,
-          defaultModels: globalProviders.models,
-          ollamaRoleModels: globalProviders.ollamaRoleModels,
-          needsVision: task.type === "visual-review",
-          needsMcp: mcpServers.length > 0,
-          avoidProvider: avoid,
-          ...rctx,
-        });
+        const routed = this.routeTask(task, p, worker, rctx, globalProviders);
+        role = routed.role;
+        const { mode, mcpServers, route } = routed;
         if (!route) {
           this.notifyOnce(`route:${task.id}:${workerId}`, () =>
             this.store.addEvent({ projectId: p!.id, taskId: task.id, type: "task.waiting", level: "warn", message: `${task.key}: no authorised AI provider currently available on ${workerId}; waiting (paid APIs are never enabled automatically)` }),
@@ -1231,6 +1299,20 @@ export class Orchestrator {
         agent,
       });
       this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.leased", message: `${task.key} (attempt ${attempt}) leased to ${workerId}` });
+    }
+    for (const [rid, waiting] of deferred) {
+      const r = reserved.find((x) => x.id === rid)!;
+      const first = waiting[0];
+      const others = waiting.length > 1 ? ` (and ${waiting.length - 1} other task(s))` : "";
+      this.notifyOnce(`hold:${r.id}:${r.notBefore}:${workerId}`, () =>
+        this.store.addEvent({
+          projectId: first.projectId,
+          taskId: first.id,
+          type: "task.waiting",
+          message: `${first.key}${others} waits: a slot on ${workerId} is kept for the retry of ${r.key} (due in ${Math.max(1, Math.round((r.notBefore - now) / 1000))}s, ranked higher)`,
+          data: { heldFor: r.id, deferred: waiting.map((t) => t.key) },
+        }),
+      );
     }
     return out;
   }
@@ -2500,10 +2582,23 @@ export class Orchestrator {
   }
 
   private notifyOnce(key: string, fn: () => void, everyMs = 10 * 60_000): void {
+    const now = Date.now();
+    // Keys are per task/retry/worker: prune entries whose window has passed (they would notify again
+    // anyway) at most once per window, so the map cannot grow without bound.
+    this.notifyWindowMs = Math.max(this.notifyWindowMs, everyMs);
+    if (now - this.notifyPrunedAt >= this.notifyWindowMs) {
+      for (const [k, ts] of this.waitingNotified) if (now - ts >= this.notifyWindowMs) this.waitingNotified.delete(k);
+      this.notifyPrunedAt = now;
+    }
     const last = this.waitingNotified.get(key) ?? 0;
-    if (Date.now() - last < everyMs) return;
-    this.waitingNotified.set(key, Date.now());
+    if (now - last < everyMs) return;
+    this.waitingNotified.set(key, now);
     fn();
+  }
+
+  /** Number of de-duplication entries of `notifyOnce` (tests). */
+  notifyEntries(): number {
+    return this.waitingNotified.size;
   }
 
   private mustProject(id: string): Project {
