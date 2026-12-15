@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure, shellQuote, UNITY_TIMEOUTS, unityProjectRoot, unityProjectVersion, unityTimeout } from "@aicrew/adapters";
+import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure, isUnityEditorCrash, isTestRunCrashEnvironment, shellQuote, UNITY_TIMEOUTS, unityProjectRoot, unityProjectVersion, unityTimeout } from "@aicrew/adapters";
 import { parseTestCounts, runTests, type AdapterContext, type AdapterRegistry, type ProjectAdapter } from "@aicrew/project-sdk";
 
 const roots: string[] = [];
@@ -433,5 +433,37 @@ describe("Unity compiler-server failures", () => {
     const codeError = { ...failed, outcome: { ...failed.outcome, output: "Assets/A.cs(1,1): error CS1002: ; expected" } };
     expect(classifyUnityEnvironment(codeError, "build").status).toBe("failed");
     expect(classifyUnityEnvironment({ ...failed, status: "passed" as const }, "build").status).toBe("passed");
+  });
+
+  it("an editor crash (native stack dump, no timeout, no compile error) is a transient environment failure", () => {
+    const crashLog = [
+      "Start importing Packages/com.unity.render-pipelines.core/Editor/X.urtshader using Guid(5a2a) (ScriptedImporter)",
+      "Obtained 27 stack frames.",
+      "#0  0x00000000000000 in (Unknown)",
+      "#1  0x0000015edf79cc in Burst.Compiler.IL.Server.CompilerServer:RunTask",
+    ].join("\n");
+    const outcome = { command: "Unity -batchmode -quit", cwd: "/p", exitCode: 128, durationMs: 1, output: "", timedOut: false, sandboxed: true };
+    expect(isUnityEditorCrash(crashLog, outcome)).toBe(true);
+    expect(isUnityEditorCrash("Received signal SIGSEGV\nStack trace:", { exitCode: 139, timedOut: false })).toBe(true);
+    const r = classifyUnityEnvironment({ status: "failed" as const, summary: "compile check failed (exit 128)", outcome }, "compile check", crashLog);
+    expect(r.status).toBe("blocked");
+    expect(r.summary).toContain("transient environment failure");
+    expect(r.summary).toContain("Unity editor crashed");
+    // Not a crash: a timeout, a successful exit, a compile error next to the stack dump, or no crash report at all.
+    expect(isUnityEditorCrash(crashLog, { ...outcome, timedOut: true })).toBe(false);
+    expect(isUnityEditorCrash(crashLog, { ...outcome, exitCode: 0 })).toBe(false);
+    expect(isUnityEditorCrash(`Assets/A.cs(1,1): error CS1002: ; expected\n${crashLog}`, outcome)).toBe(false);
+    expect(isUnityEditorCrash("Tests failed: 1\nNullReferenceException at Player.Update", outcome)).toBe(false);
+    expect(classifyUnityEnvironment({ status: "failed" as const, summary: "x", outcome: { ...outcome, timedOut: true } }, "build", crashLog).status).toBe("failed");
+  });
+
+  it("a test run that crashed after reporting failing tests stays a test failure; without failing results it is an environment failure", () => {
+    const crashLog = "Obtained 12 stack frames.\n#0  0x0 in (Unknown)";
+    const outcome = { exitCode: 128, timedOut: false };
+    expect(isTestRunCrashEnvironment(crashLog, outcome, { total: 566, failed: 1 })).toBe(false); // crash on quit after a failing test
+    expect(isTestRunCrashEnvironment(crashLog, outcome, null)).toBe(true); // no results file
+    expect(isTestRunCrashEnvironment(crashLog, outcome, { total: 0, failed: 0 })).toBe(true);
+    expect(isTestRunCrashEnvironment(crashLog, outcome, { total: 566, failed: 0 })).toBe(true); // all green, then crashed
+    expect(isTestRunCrashEnvironment("Tests failed", outcome, null)).toBe(false); // no crash report
   });
 });

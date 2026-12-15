@@ -312,11 +312,38 @@ export function isSharedCompilerServerFailure(text: string): boolean {
   return /error CS2011\b[^\n]*Library[\\/]Bee[\\/][^\n]*\.rsp2?\b/.test(text);
 }
 
-/** Turns a compiler-server failure into a blocked (environment) result; other results are returned as they are. */
+/**
+ * The Unity editor itself crashed (a native crash with its stack dump, e.g. inside the Burst compiler
+ * during asset import), not a code error: the run failed without timing out, the log carries Unity's
+ * native crash report and no C# compile error. The engine retries such a run a few times without
+ * charging an attempt; a crash that repeats every time blocks the task as an environment failure.
+ */
+export function isUnityEditorCrash(text: string, outcome?: { exitCode: number | null; timedOut: boolean }): boolean {
+  if (outcome && (outcome.timedOut || outcome.exitCode === 0)) return false;
+  if (/error CS\d+/.test(text)) return false;
+  return /^Obtained \d+ stack frames\.?\s*$|Received signal SIG(SEGV|BUS|ILL|ABRT)\b|^Crash!!!/m.test(text);
+}
+
+/**
+ * A crashed Unity test run is an environment failure only when it left no failing test to report: the
+ * editor can crash on quit after writing the NUnit results, and failing tests must still reach the agent.
+ */
+export function isTestRunCrashEnvironment(log: string, outcome: { exitCode: number | null; timedOut: boolean } | undefined, counts: { total?: number; failed?: number } | null): boolean {
+  if (!isUnityEditorCrash(log, outcome)) return false;
+  return !((counts?.total ?? 0) > 0 && (counts?.failed ?? 0) > 0);
+}
+
+/** Turns a compiler-server failure or an editor crash into a blocked (environment) result; other results are returned as they are. */
 export function classifyUnityEnvironment<T extends CommandResult>(r: T, label: string, log = ""): T {
   if (r.status !== "failed") return r;
-  if (!isSharedCompilerServerFailure(`${log}\n${r.outcome?.output ?? ""}`)) return r;
-  return { ...r, status: "blocked", summary: `${label}: ${TRANSIENT_ENVIRONMENT_FAILURE}: the C# compiler server could not open Unity's response files (error CS2011 on Library/Bee/*.rsp); not a code error` };
+  const text = `${log}\n${r.outcome?.output ?? ""}`;
+  if (isSharedCompilerServerFailure(text)) {
+    return { ...r, status: "blocked", summary: `${label}: ${TRANSIENT_ENVIRONMENT_FAILURE}: the C# compiler server could not open Unity's response files (error CS2011 on Library/Bee/*.rsp); not a code error` };
+  }
+  if (isUnityEditorCrash(text, r.outcome)) {
+    return { ...r, status: "blocked", summary: `${label}: ${TRANSIENT_ENVIRONMENT_FAILURE}: the Unity editor crashed (native crash report in the log, exit ${r.outcome?.exitCode ?? "?"}, no C# compile error); not a code error` };
+  }
+  return r;
 }
 
 /**
@@ -464,7 +491,7 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   /** Runs a Unity batch-mode command and classifies the result from exit code + log. */
-  private async runUnity(ctx: AdapterContext, editorPath: string | null, command: string, label: string, logFile: string, timeoutMs = unityTimeout(ctx, "compile")): Promise<CommandResult & { log: string }> {
+  private async runUnity(ctx: AdapterContext, editorPath: string | null, command: string, label: string, logFile: string, timeoutMs = unityTimeout(ctx, "compile"), crashIsEnvironment = true): Promise<CommandResult & { log: string }> {
     mkdirSync(ctx.artifactsDir, { recursive: true });
     rmSync(logFile, { force: true });
     const r = await runStep(this.unityContext(ctx, editorPath), command, label, timeoutMs);
@@ -478,6 +505,8 @@ export class UnityAdapter extends CommandAdapter {
       const lines = a.compileErrors.slice(0, 15);
       return { ...r, log, status: "failed", summary: `${label}: C# compilation errors${lines.length ? `:\n${lines.join("\n")}${a.compileErrors.length > lines.length ? `\n... ${a.compileErrors.length - lines.length} more` : ""}` : " (Scripts have compiler errors)"}` };
     }
+    // Test runs pass false and apply the crash rule only after reading the results (a crash on quit after failing tests is a test failure).
+    if (crashIsEnvironment && r.status === "failed" && isUnityEditorCrash(log, r.outcome)) return { ...classifyUnityEnvironment(r, label, log), log };
     return { ...r, log };
   }
 
@@ -489,7 +518,10 @@ export class UnityAdapter extends CommandAdapter {
   private async unityTests(ctx: AdapterContext, platform: "EditMode" | "PlayMode"): Promise<TestReport> {
     const label = `${platform} tests`;
     const override = platform === "EditMode" ? ctx.overrides?.test : ctx.overrides?.e2e;
-    if (override) return classifyUnityEnvironment(await runTests(this.unityContext(ctx, null), override, label, unityTimeout(ctx, "tests")), label);
+    if (override) {
+      const t = await runTests(this.unityContext(ctx, null), override, label, unityTimeout(ctx, "tests"));
+      return (t.failed ?? 0) > 0 ? t : classifyUnityEnvironment(t, label); // reported failing tests reach the agent even after a crash
+    }
     const { caps, dir, editorPath, blocked } = this.preflight(ctx);
     const command = platform === "EditMode" ? caps.commands.test : caps.commands.e2e;
     if (!command) return { status: "not_executed", summary: `no ${platform} test assembly found in this Unity project` };
@@ -498,13 +530,15 @@ export class UnityAdapter extends CommandAdapter {
     const results = platform === "EditMode" ? p.editResults : p.playResults;
     const logFile = platform === "EditMode" ? p.editLog : p.playLog;
     rmSync(results, { force: true });
-    const r = await this.runUnity(ctx, editorPath, command, label, logFile, unityTimeout(ctx, "tests"));
+    const r = await this.runUnity(ctx, editorPath, command, label, logFile, unityTimeout(ctx, "tests"), false);
     if (r.status === "blocked") return r;
     const xml = readText(results);
-    if (!xml) {
+    const parsed = xml ? parseTestCounts(xml) : null;
+    if (r.status === "failed" && !/compilation errors/.test(r.summary) && isTestRunCrashEnvironment(r.log, r.outcome, parsed)) return classifyUnityEnvironment(r, label, r.log);
+    if (!xml || !parsed) {
       return { ...r, status: "failed", summary: r.status === "failed" && /compilation errors/.test(r.summary) ? r.summary : `${label}: result file ${results} was not produced (exit ${r.outcome?.exitCode ?? "?"})` };
     }
-    const counts = parseTestCounts(xml);
+    const counts = parsed;
     if (counts.total === undefined) return { ...r, status: "failed", summary: `${label}: could not parse NUnit results in ${results}` };
     if (counts.total === 0) return { ...r, ...counts, status: "not_executed", summary: `${label}: the runner found 0 tests` };
     const failed = (counts.failed ?? 0) > 0 || r.outcome?.exitCode !== 0;
