@@ -42,8 +42,8 @@ afterEach(() => {
 });
 
 /** A project in implementation (first plan applied) with independent READY implement tasks. */
-function implementing(name: string, keys: string[]): Project {
-  const p = orch.createProject({ name, assignment: "Build a game", settings: { providerPreferences: ["fake"], maxParallelTasks: 8 } });
+function implementing(name: string, keys: string[], maxParallelTasks = 8): Project {
+  const p = orch.createProject({ name, assignment: "Build a game", settings: { providerPreferences: ["fake"], maxParallelTasks } });
   for (const t of store.listTasks(p.id)) store.updateTask(t.id, { status: "COMPLETED" });
   const proj = store.updateProject(p.id, { phase: "IMPLEMENTATION", homeWorkerId: "w", adapter: "nodejs" });
   orch.addTask(proj, { key: "planning", type: "planning", title: "plan", status: "COMPLETED" });
@@ -96,6 +96,32 @@ describe("light slot: leasing", () => {
     // Still full for heavy work.
     expect(orch.lease("w", 3)).toEqual([]);
     expect(task(p.id, "level").status).toBe("READY");
+  });
+
+  it("an input triage is not held by the project's parallel limit when the project's slots run long code tasks", () => {
+    orch.registerWorker(worker("w"));
+    const p = implementing("game", ["build", "e2e", "level"], 2);
+    expect(orch.lease("w", 2)).toHaveLength(2); // the project's limit (2) is reached
+    orch.addInput(p.id, { text: "Missions are too easy, add a way to lose." });
+    const triage = triageOf(p.id);
+    expect(keys(orch.lease("w", 3))).toEqual([triage.key]);
+    expect(orch.lease("w", 3)).toEqual([]);
+    expect(task(p.id, "level").status).toBe("READY");
+  });
+
+  it("a running triage does not count toward the project's parallel limit; heavy work stays within it", () => {
+    orch.registerWorker(worker("w", { maxConcurrentAgents: 4 }));
+    const p = implementing("game", ["build", "e2e", "level"], 2);
+    orch.addInput(p.id, { text: "Missions are too easy, add a way to lose." });
+    const triage = triageOf(p.id);
+    const first = keys(orch.lease("w", 2));
+    expect(first).toHaveLength(2);
+    expect(first[0]).toBe(triage.key); // light first, then one heavy task
+    // Worker capacity is free; the project's limit (2) admits a second heavy task because the triage does not count.
+    expect(orch.lease("w", 4)).toHaveLength(1);
+    // Two heavy tasks run: the third waits for the project's limit even though the worker has capacity.
+    expect(orch.lease("w", 4)).toEqual([]);
+    expect(store.listLeasedTasks().filter((t) => t.projectId === p.id && t.type !== "input-triage")).toHaveLength(2);
   });
 
   it("a second light task waits for the light slot (or a free normal slot)", () => {

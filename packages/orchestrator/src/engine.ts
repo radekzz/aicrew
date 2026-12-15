@@ -1109,7 +1109,8 @@ export class Orchestrator {
     // between the validation of a combined state and its merge. The executor re-checks it anyway.
     const integrating = new Set<string>();
     for (const t of this.store.listLeasedTasks()) {
-      activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
+      // Light tasks (input triage, replans) neither count toward nor wait for the per-project limit.
+      if (!isLight(t)) activeByProject.set(t.projectId, (activeByProject.get(t.projectId) ?? 0) + 1);
       if (t.type === "integrate") integrating.add(t.projectId);
     }
     const rctx = routingContext(this.store);
@@ -1120,7 +1121,8 @@ export class Orchestrator {
     const notAdmitted = (task: Task, p: Project): boolean => {
       if (p.status !== "running") return true;
       // Planning is exempt from the per-project limit: replaced work still running must not delay the plan replacing it.
-      if (task.type !== "planning" && (activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) return true;
+      // Light tasks are exempt too: a user input must get its triage while the project's slots run long builds.
+      if (task.type !== "planning" && !isLight(task) && (activeByProject.get(p.id) ?? 0) >= p.settings.maxParallelTasks) return true;
       // While a plan is being made, other work waits: a replan would replace it anyway.
       if (task.type !== "planning") {
         if (!holds.has(p.id)) {
@@ -1306,7 +1308,7 @@ export class Orchestrator {
         p = this.store.updateProject(p.id, { homeWorkerId: workerId });
         projects.set(p.id, p);
       }
-      activeByProject.set(p.id, (activeByProject.get(p.id) ?? 0) + 1);
+      if (!light) activeByProject.set(p.id, (activeByProject.get(p.id) ?? 0) + 1);
       if (task.type === "integrate") integrating.add(p.id);
       if (light) lightRunning++;
       else heavyRunning++;
