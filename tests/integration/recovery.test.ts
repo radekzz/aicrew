@@ -674,6 +674,15 @@ describe("one plan per project and capability normalisation", () => {
     expect(store.getProject(p.id)!.status).toBe("running");
   });
 
+  it("planner priorities outside the band of agent-planned work are clamped, not rejected", () => {
+    const p = inPlanning();
+    const [l] = leaseAll();
+    orch.complete(l.executionId, completion(l.leaseToken, plan({ ...planTask("urgent"), priority: 500 }, { ...planTask("never"), priority: -3 }, { ...planTask("normal"), priority: 50 })));
+    expect(store.getTaskByKey(p.id, "urgent")!.priority).toBe(100);
+    expect(store.getTaskByKey(p.id, "never")!.priority).toBe(1);
+    expect(store.getTaskByKey(p.id, "normal")!.priority).toBe(50);
+  });
+
   it("plan capabilities are normalised to the worker vocabulary and dropped strings are reported", () => {
     const p = inPlanning();
     const [l] = leaseAll();
@@ -1014,5 +1023,28 @@ describe("user decisions, studio git mechanics and delivery approval", () => {
     orch.cancelTask(review.id);
     orch.lease("w", 1);
     expect(() => orch.updateTaskCriteria(t.id, ["x"])).toThrow(/running/);
+  });
+
+  it("edits the priority of an unfinished implement/docs task (clamped); pending follow-ups move with it", () => {
+    const p = implementing();
+    const t = orch.addTask(p, { key: "feature", type: "implement", title: "Feature", status: "REVIEW_REQUIRED", priority: 50 });
+    const review = orch.addTask(p, { key: "feature-review1", type: "review", title: "Review", status: "READY", priority: 70, input: { targetTaskId: t.id } });
+    const oldReview = orch.addTask(p, { key: "feature-review0", type: "review", title: "Old review", status: "COMPLETED", priority: 70, input: { targetTaskId: t.id } });
+    const blockedFix = orch.addTask(p, { key: "feature-fix1", type: "repair", title: "Fix", status: "BLOCKED", priority: 55, input: { targetTaskId: t.id } });
+    expect(orch.updateTaskPriority(t.id, 80).priority).toBe(80);
+    expect(store.getTask(review.id)!.priority).toBe(100); // target + 20 kept
+    expect(store.getTask(blockedFix.id)!.priority).toBe(85); // a blocked follow-up runs again after a resume: moves too
+    expect(store.getTask(oldReview.id)!.priority).toBe(70); // finished follow-ups are history
+    expect(orch.updateTaskPriority(t.id, 1000).priority).toBe(100);
+    expect(orch.updateTaskPriority(t.id, -5).priority).toBe(1);
+    expect(store.listEvents(p.id).filter((e) => e.type === "task.updated" && e.message.includes("priority")).map((e) => e.message).reverse()).toEqual([
+      "feature: priority 50 -> 80",
+      "feature: priority 80 -> 100",
+      "feature: priority 100 -> 1",
+    ]);
+    // Finished tasks and system tasks (fixed priorities) cannot be changed.
+    store.updateTask(t.id, { status: "COMPLETED" });
+    expect(() => orch.updateTaskPriority(t.id, 60)).toThrow(/COMPLETED/);
+    expect(() => orch.updateTaskPriority(review.id, 60)).toThrow(/fixed priority/);
   });
 });

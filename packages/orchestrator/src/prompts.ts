@@ -1,4 +1,4 @@
-import { isStudioVerifiedAdapter, packContext, truncateMiddle, TERMINAL_TASK_STATUSES, WORKER_CAPABILITIES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
+import { isStudioVerifiedAdapter, packContext, TASK_PRIORITY, truncateMiddle, TERMINAL_TASK_STATUSES, WORKER_CAPABILITIES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
 import type { CriterionRow, FindingRow, Project, Task } from "@aicrew/persistence";
 import type { Skill } from "@aicrew/skills-engine";
 import { UNTRUSTED_CONTENT_NOTICE, untrusted } from "@aicrew/security";
@@ -147,6 +147,9 @@ export function keptChain(tasks: Task[], replanTask: Task | null): Task[] {
   if (!frozen) return keptOnReplan(tasks);
   return tasks.filter((t) => frozen.has(t.id) || frozen.has(String(t.input.targetTaskId ?? "")));
 }
+
+/** The priority scale of agent-planned tasks (planner and input triage); the engine clamps to it. */
+const PRIORITY_RULE = `\`priority\` is the relative importance on a scale of ${TASK_PRIORITY.min}-${TASK_PRIORITY.max} (higher runs first, values outside are clamped): ${TASK_PRIORITY.userRequested} = do first (foundation work everything else needs, or explicitly requested by the user), ${TASK_PRIORITY.normal} = normal, ${TASK_PRIORITY.low} = nice-to-have. Dependencies already order the work; use priority only to rank independent tasks.`;
 
 function taskLimitText(project: Project, isReplan: boolean, tasks: Task[], replanTask: Task): string {
   const max = project.settings.autonomy.maxTasks;
@@ -334,7 +337,7 @@ function deliverable(task: Task): string {
     case "architecture":
       return `Assess feasibility on the available tooling, choose the stack and adapter (one of: react, nodejs, react-native, python, dotnet, unity, unreal, blender, generic), and write architecture.md. Define NON-INTERACTIVE commands that will exist after scaffolding: install, build, test (unit+integration, must exit), lint, e2e (for web apps use Playwright with a webServer config on 127.0.0.1), preview (dev server printing its URL) and previewUrl if fixed. Record decisions as ADRs. List the skills and worker capabilities required. ${CAPABILITY_RULE} Time-box feasibility checks to a few quick commands (tool versions, \`npm view <pkg> version\`); do NOT scaffold or build prototype projects - implementation tasks will do that and the quality gates will verify it.`;
     case "planning":
-      return `Produce the implementation task graph (DAG). Task keys must be unique short kebab-case ids; dependencies may refer only to keys in your plan or to keys of COMPLETED tasks; every task has concrete acceptance criteria. The first task scaffolds the project so that every defined command works (including a first passing test). Include automated tests within feature tasks, an e2e task for critical user flows when there is a GUI, and a final documentation task (README with setup/run/test instructions). ${CAPABILITY_RULE} The same applies to customRoles.`;
+      return `Produce the implementation task graph (DAG). Task keys must be unique short kebab-case ids; dependencies may refer only to keys in your plan or to keys of COMPLETED tasks; every task has concrete acceptance criteria. The first task scaffolds the project so that every defined command works (including a first passing test). Include automated tests within feature tasks, an e2e task for critical user flows when there is a GUI, and a final documentation task (README with setup/run/test instructions). ${PRIORITY_RULE} ${CAPABILITY_RULE} The same applies to customRoles.`;
     case "implement":
     case "docs":
       return "Implement the task completely in the working directory, including automated tests for the behaviour you add. Make sure install/build/tests pass by running them. Then return the implementation report (summary, files changed, tests added, anything incomplete).";
@@ -353,7 +356,7 @@ function deliverable(task: Task): string {
     case "input-triage":
       return [
         "The user added a new input to this project while (or after) the crew worked on it. Decide how the crew reacts, WITHOUT discarding valid work. Choose exactly one `decision`:",
-        "- `add_tasks`: new work is needed on top of the current plan. Put the new tasks in `tasks` (same shape and rules as planner tasks: unique new short kebab-case keys, never the key of an existing task; `dependsOn` only new keys or existing tasks that are not cancelled; concrete acceptance criteria). Existing tasks keep running. You may also fill `criteria`.",
+        `- \`add_tasks\`: new work is needed on top of the current plan. Put the new tasks in \`tasks\` (same shape and rules as planner tasks: unique new short kebab-case keys, never the key of an existing task; \`dependsOn\` only new keys or existing tasks that are not cancelled; concrete acceptance criteria). Existing tasks keep running. You may also fill \`criteria\`. ${PRIORITY_RULE} The new tasks implement the user's own request: the studio raises their priority to at least ${TASK_PRIORITY.userRequested} and at least the highest priority of the unfinished planned tasks, so they are not scheduled behind work planned earlier.`,
         "- `update_criteria`: only acceptance criteria change. In `criteria.project` add/update/remove project criteria (update/remove need the existing id, e.g. AC3; for add use id null); in `criteria.tasks` give the complete new criteria list of tasks that are NOT completed (completed or running tasks are never changed).",
         "- `replan`: the input changes direction so much that the unfinished work must be planned again (this cancels ALL unfinished tasks; use it only when add_tasks/update_criteria cannot express the change).",
         "- `no_change`: the input is already satisfied by the plan or needs nothing (explain why in `summary`).",

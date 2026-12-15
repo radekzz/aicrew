@@ -277,11 +277,26 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
   app.post<{ Params: { id: string } }>("/api/tasks/:id/retry", async (req) => orchestrator.retryTask(req.params.id));
   app.post<{ Params: { id: string } }>("/api/tasks/:id/cancel", async (req) => orchestrator.cancelTask(req.params.id));
   app.patch<{ Params: { id: string } }>("/api/tasks/:id", { bodyLimit: 128 * 1024 }, async (req) => {
-    const { acceptanceCriteria } = z
-      .strictObject({ acceptanceCriteria: z.array(z.string().trim().min(1).max(2000)).max(50) })
+    const body = z
+      .strictObject({
+        acceptanceCriteria: z.array(z.string().trim().min(1).max(2000)).max(50).optional(),
+        // Clamped by the engine to the band of agent-planned work (TASK_PRIORITY), not rejected.
+        priority: z.number().int().optional(),
+      })
+      .refine((b) => b.acceptanceCriteria !== undefined || b.priority !== undefined, "acceptanceCriteria or priority is required")
       .parse(req.body);
-    const t = orchestrator.updateTaskCriteria(req.params.id, acceptanceCriteria);
-    store.audit({ projectId: t.projectId, actor: "admin", action: "task.update", detail: `${t.key}: acceptance criteria (${acceptanceCriteria.length})` });
+    const before = store.getTask(req.params.id);
+    if (!before) throw new NotFoundError("task not found");
+    // All-or-nothing: every requested change is checked before anything is written (one transaction).
+    if (body.priority !== undefined) orchestrator.assertPriorityEditable(before);
+    const t = store.tx(() => {
+      let cur = before;
+      if (body.acceptanceCriteria !== undefined) cur = orchestrator.updateTaskCriteria(before.id, body.acceptanceCriteria);
+      if (body.priority !== undefined) cur = orchestrator.updateTaskPriority(before.id, body.priority);
+      return cur;
+    });
+    if (body.acceptanceCriteria !== undefined) store.audit({ projectId: t.projectId, actor: "admin", action: "task.update", detail: `${t.key}: acceptance criteria (${body.acceptanceCriteria.length})` });
+    if (body.priority !== undefined) store.audit({ projectId: t.projectId, actor: "admin", action: "task.update", detail: `${t.key}: priority ${before.priority} -> ${t.priority}` });
     return t;
   });
   app.get<{ Querystring: { projectId?: string; status?: string; limit?: string } }>("/api/executions", async (req) =>

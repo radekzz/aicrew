@@ -71,6 +71,21 @@ export const ArchitectureOutput = z.strictObject({
 });
 export type ArchitectureOutput = z.infer<typeof ArchitectureOutput>;
 
+/**
+ * One priority scale for agent-planned work (planner, input triage and user edits of implement/docs
+ * tasks). Higher runs first. Bands: 80 = do first / explicitly requested by the user, 50 = normal,
+ * 20 = nice-to-have. System tasks keep fixed priorities (set-up and planning 85-100, follow-ups of a
+ * task = its priority + 5..30), so work already in progress (review, repair, merge) still finishes
+ * before fresh work of the same band. Values outside [min, max] are clamped, never rejected.
+ */
+export const TASK_PRIORITY = { min: 1, max: 100, userRequested: 80, normal: 50, low: 20 } as const;
+
+/** Clamps an agent- or user-chosen priority into the band of agent-planned work (non-numbers: normal). */
+export function clampTaskPriority(n: number): number {
+  if (!Number.isFinite(n)) return TASK_PRIORITY.normal;
+  return Math.max(TASK_PRIORITY.min, Math.min(TASK_PRIORITY.max, Math.round(n)));
+}
+
 export const PlannedTask = z.strictObject({
   key: Str,
   title: Str,
@@ -78,7 +93,10 @@ export const PlannedTask = z.strictObject({
   role: Str,
   acceptanceCriteria: StrList,
   dependsOn: StrList,
-  priority: z.number().int(),
+  priority: z
+    .number()
+    .int()
+    .describe("Relative importance 1-100, higher runs first: 80 = do first / user-requested, 50 = normal, 20 = nice-to-have. Out-of-range values are clamped."),
   requiredCapabilities: StrList,
   complexity: z.enum(["light", "standard", "complex"]),
   skills: StrList,

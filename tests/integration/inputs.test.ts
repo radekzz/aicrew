@@ -162,6 +162,49 @@ describe("user inputs: triage", () => {
     expect(orch.memory.get(p.id, "inputs.md")).toContain("decision: add_tasks");
   });
 
+  it("add_tasks implements a user request: its priority is lifted to the user-request floor (never behind planned work)", () => {
+    const p = implementing();
+    store.updateTask(task(p.id, "core").id, { priority: 75 });
+    store.updateTask(task(p.id, "ui").id, { priority: 90 }); // highest unfinished planned priority
+    const done = orch.addTask(p, { key: "finished", type: "implement", title: "Finished", status: "COMPLETED", priority: 99 });
+    expect(done.status).toBe("COMPLETED");
+    orch.addInput(p.id, { text: "Add a CSV export." });
+    const l = leaseKey("input-1-triage");
+    expect(l.agent!.prompt).toMatch(/`priority` is the relative importance on a scale of 1-100/);
+    expect(l.agent!.prompt).toContain("raises their priority to at least 80");
+    orch.complete(l.executionId, completion(l.leaseToken, triage("add_tasks", { tasks: [{ ...planTask("export"), priority: 2 }, { ...planTask("export-all"), priority: 400 }] })));
+    expect(task(p.id, "export").priority).toBe(90); // max(80, unfinished planned 75/90); completed 99 ignored
+    expect(task(p.id, "export-all").priority).toBe(100); // above the floor: kept, clamped to the band
+    expect(store.listEvents(p.id).find((e) => e.type === "task.priority")!.message).toContain("export 2 -> 90");
+
+    // Without higher planned work the floor is the "user-requested" band value.
+    const q = implementing();
+    orch.addInput(q.id, { text: "Dark mode." });
+    const l2 = leaseKey("input-1-triage");
+    orch.complete(l2.executionId, completion(l2.leaseToken, triage("add_tasks", { tasks: [{ ...planTask("dark"), priority: 20 }] })));
+    expect(task(q.id, "dark").priority).toBe(80);
+  });
+
+  it("add_tasks also lifts unfinished prerequisites of the requested work to the floor", () => {
+    const p = implementing();
+    // ui (pending) depends on core (pending here); base is an unrelated, higher planned task.
+    store.updateTask(task(p.id, "core").id, { priority: 10 });
+    store.updateTask(task(p.id, "ui").id, { priority: 30 });
+    const other = orch.addTask(p, { key: "other", type: "implement", title: "Other", priority: 85 });
+    const done = orch.addTask(p, { key: "done", type: "implement", title: "Done", status: "COMPLETED", priority: 5 });
+    orch.addInput(p.id, { text: "Export the UI state." });
+    const l = leaseKey("input-1-triage");
+    orch.complete(l.executionId, completion(l.leaseToken, triage("add_tasks", { tasks: [planTask("export", ["ui", "done"])] })));
+    expect(task(p.id, "export").priority).toBe(85);
+    expect(task(p.id, "ui").priority).toBe(85);
+    expect(task(p.id, "core").priority).toBe(85); // transitive prerequisite
+    expect(store.getTask(other.id)!.priority).toBe(85);
+    expect(store.getTask(done.id)!.priority).toBe(5); // completed work untouched
+    const ev = store.listEvents(p.id).find((e) => e.type === "task.priority" && e.message.includes("prerequisite"))!;
+    expect(ev.message).toContain("ui 30 -> 85");
+    expect(ev.message).toContain("core 10 -> 85");
+  });
+
   it("validates added task keys and dependencies (agent retries) and fails clearly above maxTasks", () => {
     const p = implementing({ autonomy: { maxTasks: 3, maxTaskAttempts: 6 } });
     store.updateTask(task(p.id, "planning").id, { status: "COMPLETED" });

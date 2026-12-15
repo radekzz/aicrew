@@ -242,6 +242,22 @@ describe("catalog and provider settings API", () => {
       const patched = await call("PATCH", `/api/tasks/${open.id}`, { acceptanceCriteria: ["project builds"] });
       expect(patched.status).toBe(200);
       expect(((await patched.json()) as { acceptanceCriteria: string[] }).acceptanceCriteria).toEqual(["project builds"]);
+      // Priority edits: implement/docs tasks only, clamped to the band, never for finished tasks.
+      expect((await call("PATCH", `/api/tasks/${open.id}`, {})).status).toBe(400);
+      expect((await call("PATCH", `/api/tasks/${open.id}`, { priority: 2.5 })).status).toBe(400);
+      expect((await call("PATCH", `/api/tasks/${open.id}`, { priority: 60 })).status).toBe(409); // set-up task: fixed priority
+      // All-or-nothing: a refused priority leaves the criteria in the same request unwritten (and unaudited).
+      const auditBefore = cp.store.listAudit(proj.id, 100).length;
+      expect((await call("PATCH", `/api/tasks/${open.id}`, { acceptanceCriteria: ["changed"], priority: 60 })).status).toBe(409);
+      expect(cp.store.getTask(open.id)!.acceptanceCriteria).toEqual(["project builds"]);
+      expect(cp.store.listAudit(proj.id, 100)).toHaveLength(auditBefore);
+      const work = cp.orchestrator.addTask(cp.store.getProject(proj.id)!, { key: "feature", type: "implement", title: "Feature", priority: 50 });
+      const raised = await call("PATCH", `/api/tasks/${work.id}`, { priority: 250 });
+      expect(raised.status).toBe(200);
+      expect(((await raised.json()) as { priority: number }).priority).toBe(100);
+      cp.store.updateTask(work.id, { status: "COMPLETED" });
+      expect((await call("PATCH", `/api/tasks/${work.id}`, { priority: 10 })).status).toBe(409);
+      expect(cp.store.listAudit(proj.id, 100).map((a) => a.detail)).toContain("feature: priority 50 -> 100");
       const audit = (await (await call("GET", "/api/audit")).json()) as Array<{ action: string }>;
       expect(audit.map((a) => a.action)).toEqual(expect.arrayContaining(["catalog.role.create", "catalog.role.override", "catalog.role.reset", "catalog.skill.create", "providers.settings", "task.update"]));
     } finally {

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertOctagon, Ban, CheckSquare, Loader2, RotateCcw } from "lucide-react";
 import type { ProjectBundle, Task } from "@/lib/types";
 import { api } from "@/lib/api";
@@ -8,6 +8,11 @@ import { Sheet } from "@/components/ui/dialog";
 import { Chip, StatusBadge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EmptyState, JsonBlock } from "@/components/ui/misc";
+import { FieldHint, Input } from "@/components/ui/input";
+
+/** Band of agent-planned task priorities (TASK_PRIORITY in @aicrew/shared; the API clamps to it). */
+const PRIORITY_MIN = 1;
+const PRIORITY_MAX = 100;
 
 export function TaskActions({ task, size = "xs" }: { task: Task; size?: "xs" | "sm" }) {
   const key = [["project", task.projectId]];
@@ -29,6 +34,46 @@ export function TaskActions({ task, size = "xs" }: { task: Task; size?: "xs" | "
           {cancel.isPending ? <Loader2 className="animate-spin" /> : <Ban />} Cancel
         </Button>
       )}
+    </div>
+  );
+}
+
+/** Priority editor of an unfinished implement/docs task (PATCH /api/tasks/:id clamps and audits). */
+function PriorityEditor({ task }: { task: Task }) {
+  // Raw text while typing (clearing the field must not jump to 1); clamped and rounded on blur/Save.
+  const [raw, setRaw] = useState(String(task.priority));
+  useEffect(() => setRaw(String(task.priority)), [task.priority]);
+  const parsed = raw.trim() === "" ? NaN : Number(raw);
+  const value = Number.isFinite(parsed) ? Math.max(PRIORITY_MIN, Math.min(PRIORITY_MAX, Math.round(parsed))) : null;
+  const save = useAction({
+    fn: (priority: number) => api.patch(`/api/tasks/${task.id}`, { priority }),
+    success: (priority) => `${task.key} priority set to ${priority}`,
+    invalidate: [["project", task.projectId]],
+  });
+  return (
+    <div>
+      <div className="flex items-center gap-2">
+        <Input
+          aria-label={`Priority of ${task.key}`}
+          type="number"
+          min={PRIORITY_MIN}
+          max={PRIORITY_MAX}
+          value={raw}
+          onChange={(e) => setRaw(e.target.value)}
+          onBlur={() => setRaw(value === null ? String(task.priority) : String(value))}
+          className="w-24 font-mono"
+        />
+        <Button size="sm" variant="secondary" onClick={() => {
+            if (value === null) return;
+            setRaw(String(value));
+            save.mutate(value);
+          }} disabled={save.isPending || value === null || value === task.priority}>
+          {save.isPending && <Loader2 className="animate-spin" />} Save
+        </Button>
+      </div>
+      <FieldHint>
+        {PRIORITY_MIN}-{PRIORITY_MAX}, higher runs first: 80 = do first / user request, 50 = normal, 20 = nice-to-have. Review, repair and merge of this task follow it.
+      </FieldHint>
     </div>
   );
 }
@@ -128,6 +173,11 @@ export function TaskDrawer({ data, taskId, onClose }: { data: ProjectBundle; tas
               </div>
             )}
           </Section>
+          {(task.type === "implement" || task.type === "docs") && !["COMPLETED", "CANCELLED"].includes(task.status) && (
+            <Section title="Priority">
+              <PriorityEditor task={task} />
+            </Section>
+          )}
           <Section title={`Acceptance criteria (${task.acceptanceCriteria.length})`}>
             {task.acceptanceCriteria.length ? (
               <ul className="space-y-1">

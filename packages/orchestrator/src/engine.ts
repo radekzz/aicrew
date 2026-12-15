@@ -30,7 +30,9 @@ import {
   type GateResult,
   CLAUDE_RESUME_NOT_FOUND,
   DEFAULT_LIGHT_SLOTS,
+  TASK_PRIORITY,
   TRANSIENT_ENVIRONMENT_FAILURE,
+  clampTaskPriority,
   type GlobalProviderSettings,
   type Heartbeat,
   type LeasedTask,
@@ -379,6 +381,43 @@ export class Orchestrator {
       if (r.type === "review" && r.input.targetTaskId === t.id && (r.status === "PENDING" || r.status === "READY")) this.store.updateTask(r.id, { acceptanceCriteria });
     }
     this.store.addEvent({ projectId: t.projectId, taskId: t.id, type: "task.updated", level: "decision", message: `${t.key}: acceptance criteria edited (${acceptanceCriteria.length})` });
+    return updated;
+  }
+
+  /**
+   * Changes the priority of an unfinished agent-planned (implement/docs) task (admin), clamped to the
+   * band of agent-planned work. Follow-ups of the task that have not started yet (review, repair,
+   * conflict, integration: target priority + offset) move by the same amount.
+   */
+  updateTaskPriority(taskId: string, priority: number): Task {
+    const t = this.mustTask(taskId);
+    this.assertPriorityEditable(t);
+    const next = clampTaskPriority(priority);
+    if (next === t.priority) return t;
+    const updated = this.store.tx(() => this.setPlannedPriority(t, next));
+    this.store.addEvent({ projectId: t.projectId, taskId: t.id, type: "task.updated", level: "decision", message: `${t.key}: priority ${t.priority} -> ${next}`, data: { from: t.priority, to: next } });
+    return updated;
+  }
+
+  /** Throws (409) when the priority of the task cannot be changed: finished, or a system task with a fixed priority. */
+  assertPriorityEditable(t: Task): void {
+    if (t.status === "COMPLETED" || t.status === "CANCELLED") throw Object.assign(new Error(`Task is ${t.status}`), { statusCode: 409 });
+    if (t.type !== "implement" && t.type !== "docs") throw Object.assign(new Error(`Only implement/docs task priorities can be changed (task type ${t.type} has a fixed priority)`), { statusCode: 409 });
+  }
+
+  /**
+   * Sets an implement/docs task's priority and moves its follow-ups that have not started yet (review,
+   * repair, conflict, integration; also BLOCKED ones, which run again after a resume) by the same delta.
+   * Follow-ups are deliberately not clamped: they are system tasks whose priority is target + offset,
+   * and clamping would collapse that offset and let fresh work overtake work in progress.
+   */
+  private setPlannedPriority(t: Task, next: number): Task {
+    const delta = next - t.priority;
+    const updated = this.store.updateTask(t.id, { priority: next });
+    for (const f of this.store.listTasks(t.projectId)) {
+      if (f.input.targetTaskId !== t.id || f.leaseExecutionId || !["PENDING", "READY", "RETRYING", "BLOCKED"].includes(f.status)) continue;
+      this.store.updateTask(f.id, { priority: f.priority + delta });
+    }
     return updated;
   }
 
@@ -753,7 +792,22 @@ export class Orchestrator {
             }
             this.normalizeCaps(p.id, task, newTasks.flatMap((t) => t.requiredCapabilities));
             const projectCaps = this.projectCaps(p.id);
-            created = newTasks.map((t) => this.addPlannedTask(p, t, v.keyMap.get(t.key)!, v.deps.get(v.keyMap.get(t.key)!) ?? [], projectCaps));
+            // Added tasks implement an explicit user request: never scheduled behind the planned work.
+            const floor = userRequestPriorityFloor(existing);
+            const lifted = newTasks.filter((t) => clampTaskPriority(t.priority) < floor).map((t) => `${v.keyMap.get(t.key)} ${t.priority} -> ${floor}`);
+            if (lifted.length) {
+              this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.priority", message: `${label}: priority raised to the user-request floor ${floor}: ${truncateMiddle(lifted.join(", "), 400)}`, data: { floor } });
+            }
+            created = newTasks.map((t) =>
+              this.addPlannedTask(p, { ...t, priority: Math.max(floor, clampTaskPriority(t.priority)) }, v.keyMap.get(t.key)!, v.deps.get(v.keyMap.get(t.key)!) ?? [], projectCaps),
+            );
+            // A low-priority prerequisite would hold the request back behind other planned work: unfinished
+            // implement/docs tasks the new tasks (transitively) depend on are lifted to the floor too.
+            const prereqs = unfinishedPrerequisites(this.store.listTasks(p.id), created).filter((t) => (t.type === "implement" || t.type === "docs") && t.priority < floor);
+            for (const t of prereqs) this.setPlannedPriority(t, floor);
+            if (prereqs.length) {
+              this.store.addEvent({ projectId: p.id, taskId: task.id, type: "task.priority", message: `${label}: prerequisite(s) of the requested work raised to ${floor}: ${truncateMiddle(prereqs.map((t) => `${t.key} ${t.priority} -> ${floor}`).join(", "), 400)}`, data: { floor, tasks: prereqs.map((t) => t.key) } });
+            }
           }
           notes = this.applyCriteriaChanges(p, task, changes);
           this.completeTask(task, c, { decision: out.decision, summary: out.summary, tasks: created.map((t) => t.key), notes });
@@ -2068,7 +2122,7 @@ export class Orchestrator {
       role,
       acceptanceCriteria: t.acceptanceCriteria,
       dependencies,
-      priority: Math.max(1, Math.min(99, t.priority)),
+      priority: clampTaskPriority(t.priority),
       requiredCaps: [...new Set([...normalizeCapabilities(t.requiredCapabilities).caps, ...projectCaps])],
       complexity: t.complexity,
       skills: t.skills,
@@ -2680,6 +2734,33 @@ export function validateAddedTasks(existing: Task[], tasks: PlannedTask[]): { ke
   }
   assertAcyclic(deps);
   return { keyMap, deps, droppedDeps };
+}
+
+/**
+ * Lowest priority of a task added by an input triage (an explicit user request): the "user-requested"
+ * band value or the highest priority among the project's unfinished agent-planned (implement/docs)
+ * tasks, whichever is higher, so the request is never scheduled behind work planned before it.
+ * Always applied (a triage cannot mark a user request as less important); the user can lower it
+ * afterwards (PATCH /api/tasks/:id).
+ */
+export function userRequestPriorityFloor(tasks: Task[]): number {
+  const open = tasks.filter((t) => (t.type === "implement" || t.type === "docs") && t.status !== "COMPLETED" && t.status !== "CANCELLED").map((t) => t.priority);
+  return clampTaskPriority(Math.max(TASK_PRIORITY.userRequested, ...open));
+}
+
+/** Unfinished (not COMPLETED/CANCELLED) tasks the given tasks transitively depend on, by dependency key. */
+export function unfinishedPrerequisites(all: Task[], from: Task[]): Task[] {
+  const byKey = new Map(all.map((t) => [t.key, t]));
+  const own = new Set(from.map((t) => t.id));
+  const seen = new Map<string, Task>();
+  const stack = from.flatMap((t) => t.dependencies);
+  while (stack.length) {
+    const d = byKey.get(stack.pop()!);
+    if (!d || seen.has(d.id) || d.status === "COMPLETED" || d.status === "CANCELLED") continue;
+    seen.set(d.id, d);
+    stack.push(...d.dependencies);
+  }
+  return [...seen.values()].filter((t) => !own.has(t.id));
 }
 
 /** Separates the user-input sections the studio appends to requirements.md from the rest. */
