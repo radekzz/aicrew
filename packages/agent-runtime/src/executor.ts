@@ -98,18 +98,24 @@ export async function executeTask(lease: LeasedTask, deps: ExecutorDeps): Promis
   // workspacesDir too: other projects' worktrees live there even when it is outside the studio home.
   addProtectedRoots([deps.projectsDir, deps.workspacesDir, ...(lease.protectedPaths ?? [])]);
   try {
-    switch (lease.task.type) {
-      case "bootstrap":
-        return await bootstrap(lease, deps);
-      case "integrate":
-        return await integrate(lease, deps);
-      case "quality":
-        return await quality(lease, deps);
-      case "deliver":
-        return await deliver(lease, deps);
-      default:
-        return await agentTask(lease, deps);
-    }
+    const completion = await (async (): Promise<Completion> => {
+      switch (lease.task.type) {
+        case "bootstrap":
+          return await bootstrap(lease, deps);
+        case "integrate":
+          return await integrate(lease, deps);
+        case "quality":
+          return await quality(lease, deps);
+        case "deliver":
+          return await deliver(lease, deps);
+        default:
+          return await agentTask(lease, deps);
+      }
+    })();
+    // A failure produced by the abort itself (a Unity run killed or cancelled while waiting for the
+    // one-at-a-time lock, e.g. on a worker stop) is a cancellation: re-queued without charging an attempt.
+    if (deps.signal.aborted && completion.status === "failed") return { ...base(), status: "cancelled", failureClass: "cancelled", error: "cancelled" };
+    return completion;
   } catch (e) {
     if (deps.signal.aborted) return { ...base(), status: "cancelled", failureClass: "cancelled", error: "cancelled" };
     const msg = (e as Error).stack ?? String(e);
@@ -381,6 +387,8 @@ async function quality(lease: LeasedTask, deps: ExecutorDeps): Promise<Completio
   gates.push(documentationGate(ws));
 
   for (const a of await adapter.collectArtifacts(ctx).catch(() => [] as ArtifactRef[])) artifacts.push(a);
+  // Gates of an aborted run (killed, or cancelled while waiting for Unity) say nothing about the project.
+  if (deps.signal.aborted) throw new Error("cancelled during quality run");
   const reportPath = join(ctx.artifactsDir, "gates.json");
   writeFileSync(reportPath, JSON.stringify({ cycle, adapter: adapter.id, capabilities: caps, gates }, null, 2));
   const report: ArtifactRef = { kind: "report", name: `quality-${cycle}.json`, workerPath: reportPath, uploaded: false, mimeType: "application/json" };
@@ -604,6 +612,9 @@ async function validateWorktree(lease: LeasedTask, deps: ExecutorDeps, cwd: stri
   const notes: string[] = [];
   try {
     gates = await quickValidate(lease, deps, cwd, commands, docsOnly);
+    // Results of an aborted validation (runs killed or cancelled while waiting for Unity) say nothing about
+    // the code: never report them as a failed validation (executeTask turns this into a cancellation).
+    if (deps.signal.aborted) throw new Error("cancelled during studio validation");
   } finally {
     const produced = (await untrackedFiles(cwd).catch(() => [] as string[])).filter((f) => !untrackedBefore.has(f));
     const companions = await companionFiles(cwd, produced);

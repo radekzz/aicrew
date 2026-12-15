@@ -347,6 +347,47 @@ export function classifyUnityEnvironment<T extends CommandResult>(r: T, label: s
 }
 
 /**
+ * One Unity run at a time per worker process: compile checks, builds, EditMode and PlayMode/e2e runs
+ * (which start the editor and often the game player) wait for each other in FIFO order, so parallel
+ * tasks never run the game twice at once or load several editors into memory. The wait does not count
+ * toward the run's timeout. A run whose task is cancelled while waiting returns without starting Unity.
+ * A project lint override is serialized too (it may start the editor). Workers in separate processes, and
+ * projects that run Unity through another adapter (generic, dotnet), are not coordinated.
+ */
+let unityQueue: Promise<void> = Promise.resolve();
+let unityWaiting = 0;
+
+export async function withUnityRun<T extends CommandResult>(label: string, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+  const previous = unityQueue;
+  let release!: () => void;
+  const mine = new Promise<void>((resolve) => (release = resolve));
+  // The next run waits for this one and, through `previous`, for every run queued before it.
+  unityQueue = previous.then(() => mine);
+  unityWaiting++;
+  try {
+    const aborted = await new Promise<boolean>((resolve) => {
+      if (signal?.aborted) return resolve(true);
+      const onAbort = () => resolve(true);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      void previous.then(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(false);
+      });
+    });
+    unityWaiting--;
+    if (aborted) return { status: "failed", summary: `${label}: cancelled while waiting for another Unity run` } as T;
+    return await run();
+  } finally {
+    release();
+  }
+}
+
+/** Runs waiting for the lock (not yet started) in this process, for tests and diagnostics. */
+export function unityRunsQueued(): number {
+  return unityWaiting;
+}
+
+/**
  * Timeouts of Unity runs (editor start, asset import and compilation of a cold Library/ take tens
  * of minutes). They also apply to project command overrides (e.g. `bash unity-game/tools/build.sh`),
  * which run the same editor. ctx.timeoutMs is a generic default for command adapters; it is only
@@ -555,6 +596,10 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async typecheck(ctx: AdapterContext): Promise<ValidationReport> {
+    return withUnityRun("compile check", ctx.signal, () => this.typecheckNow(ctx));
+  }
+
+  private async typecheckNow(ctx: AdapterContext): Promise<ValidationReport> {
     if (ctx.overrides?.typecheck) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.typecheck, "compile check", unityTimeout(ctx, "compile")), "compile check");
     const { caps, dir, editorPath, blocked } = this.preflight(ctx);
     if (blocked) return blocked;
@@ -564,6 +609,10 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async build(ctx: AdapterContext): Promise<CommandResult> {
+    return withUnityRun("build", ctx.signal, () => this.buildNow(ctx));
+  }
+
+  private async buildNow(ctx: AdapterContext): Promise<CommandResult> {
     if (ctx.overrides?.build) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.build, "build", unityTimeout(ctx, "build")), "build");
     const { caps, dir, editorPath, scripted, blocked } = this.preflight(ctx);
     if (blocked) return blocked;
@@ -575,17 +624,18 @@ export class UnityAdapter extends CommandAdapter {
   }
 
   async test(ctx: AdapterContext): Promise<TestReport> {
-    const { log: _l, ...r } = (await this.unityTests(ctx, "EditMode")) as TestReport & { log?: string };
+    const { log: _l, ...r } = (await withUnityRun("EditMode tests", ctx.signal, () => this.unityTests(ctx, "EditMode"))) as TestReport & { log?: string };
     return r;
   }
 
   async e2e(ctx: AdapterContext): Promise<TestReport> {
-    const { log: _l, ...r } = (await this.unityTests(ctx, "PlayMode")) as TestReport & { log?: string };
+    const { log: _l, ...r } = (await withUnityRun("PlayMode tests", ctx.signal, () => this.unityTests(ctx, "PlayMode"))) as TestReport & { log?: string };
     return r;
   }
 
   async lint(ctx: AdapterContext): Promise<ValidationReport> {
-    if (ctx.overrides?.lint) return classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides.lint, "lint"), "lint");
+    // A project lint script may start the editor (analyzers): it is serialized like the other Unity runs.
+    if (ctx.overrides?.lint) return withUnityRun("lint", ctx.signal, async () => classifyUnityEnvironment(await runStep(this.unityContext(ctx, null), ctx.overrides!.lint!, "lint"), "lint"));
     return { status: "not_applicable", summary: "no lint gate for Unity projects (compiler warnings are reported by the compile check)" };
   }
 

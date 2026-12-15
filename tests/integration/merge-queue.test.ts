@@ -249,6 +249,21 @@ describe("worker: validation of combined states", { timeout: 180_000 }, () => {
     expect(g(wt.path, "merge-base", "--is-ancestor", before, "HEAD")).toBe("");
   });
 
+  it("a validation interrupted by a worker stop is a cancellation, never a failed combination or a charged attempt", async () => {
+    const l = await setup();
+    const wt = await regression(l);
+    const before = g(l.integrationPath, "rev-parse", "HEAD");
+    const h = harness(l);
+    const ac = new AbortController();
+    ac.abort(); // e.g. the worker stops while the validation runs or waits for the Unity lock
+    const r = await executeTask(h.lease("integrate", { validatedCommit: g(wt.path, "rev-parse", "HEAD") }), { ...(await h.deps()), signal: ac.signal });
+    expect(r.status).toBe("cancelled");
+    expect(r.failureClass).toBe("cancelled");
+    expect(g(l.integrationPath, "rev-parse", "HEAD")).toBe(before);
+    const c = await executeTask(h.lease("conflict"), { ...(await h.deps()), signal: ac.signal });
+    expect(c.status).toBe("cancelled");
+  });
+
   it("integrate: a branch behind the integration head whose combination passes is merged as the validated tree", async () => {
     const l = await setup();
     const wt = await ensureTaskWorktree(l, "feat");

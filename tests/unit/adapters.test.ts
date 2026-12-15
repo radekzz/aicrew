@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure, isUnityEditorCrash, isTestRunCrashEnvironment, shellQuote, UNITY_TIMEOUTS, unityProjectRoot, unityProjectVersion, unityTimeout } from "@aicrew/adapters";
+import { classifyUnityEnvironment, createAdapterRegistry, isSharedCompilerServerFailure, isUnityEditorCrash, isTestRunCrashEnvironment, unityRunsQueued, withUnityRun, shellQuote, UNITY_TIMEOUTS, unityProjectRoot, unityProjectVersion, unityTimeout } from "@aicrew/adapters";
 import { parseTestCounts, runTests, type AdapterContext, type AdapterRegistry, type ProjectAdapter } from "@aicrew/project-sdk";
 
 const roots: string[] = [];
@@ -465,5 +465,48 @@ describe("Unity compiler-server failures", () => {
     expect(isTestRunCrashEnvironment(crashLog, outcome, { total: 0, failed: 0 })).toBe(true);
     expect(isTestRunCrashEnvironment(crashLog, outcome, { total: 566, failed: 0 })).toBe(true); // all green, then crashed
     expect(isTestRunCrashEnvironment("Tests failed", outcome, null)).toBe(false); // no crash report
+  });
+});
+
+describe("one Unity run at a time", () => {
+  const ok = { status: "passed" as const, summary: "ok" };
+  it("runs wait for each other in FIFO order, a failing run releases the lock, a run cancelled while waiting never starts", async () => {
+    const order: string[] = [];
+    let finishFirst!: () => void;
+    const first = withUnityRun("PlayMode tests", undefined, async () => {
+      order.push("first:start");
+      await new Promise<void>((r) => (finishFirst = r));
+      order.push("first:end");
+      return ok;
+    });
+    const second = withUnityRun("compile check", undefined, async () => {
+      order.push("second:start");
+      throw new Error("boom");
+    });
+    const ac = new AbortController();
+    let cancelledRan = false;
+    const cancelled = withUnityRun("build", ac.signal, async () => {
+      cancelledRan = true;
+      return ok;
+    });
+    const third = withUnityRun("EditMode tests", undefined, async () => {
+      order.push("third:start");
+      return ok;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(order).toEqual(["first:start"]); // nobody else started while the first run is going
+    expect(unityRunsQueued()).toBe(3);
+    ac.abort();
+    const c = await cancelled;
+    expect(c.status).toBe("failed");
+    expect(c.summary).toContain("cancelled while waiting");
+    expect(cancelledRan).toBe(false);
+    expect(order).toEqual(["first:start"]); // the cancelled run did not let later runs skip the running one
+    finishFirst();
+    await expect(first).resolves.toEqual(ok);
+    await expect(second).rejects.toThrow("boom");
+    await expect(third).resolves.toEqual(ok);
+    expect(order).toEqual(["first:start", "first:end", "second:start", "third:start"]);
+    expect(unityRunsQueued()).toBe(0);
   });
 });
