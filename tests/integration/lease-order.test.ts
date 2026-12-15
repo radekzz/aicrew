@@ -233,6 +233,26 @@ describe("lease order: slot hold for imminent retries", () => {
     expect(keys(orch.lease("w", 3))).toEqual(["core"]);
   });
 
+  it("later agent-caused retries keep their slot too: the backoff stays inside the hold window", () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.999); // maximum jitter (+20 %)
+    try {
+      orch.registerWorker(worker("w"));
+      const p = project("game", [{ key: "leaf", priority: 70 }, { key: "request", priority: 80 }]);
+      const proj = store.getProject(p.id)!;
+      store.updateProject(p.id, { settings: { ...proj.settings, autonomy: { ...proj.settings.autonomy, maxTaskAttempts: 10 } } });
+      store.updateTask(task(p.id, "request").id, { maxAttempts: 10 });
+      for (let attempt = 1; attempt <= 6; attempt++) {
+        const r = leaseAndFail(p, "request"); // asserts RETRYING due within RETRY_HOLD_WINDOW_MS
+        expect(r.attempts).toBe(attempt);
+        expect(orch.lease("w", 1)).toEqual([]); // the slot is kept from the lower-priority task
+        expect(task(p.id, "leaf").status).toBe("READY");
+        tick(r.notBefore - Date.now());
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it("a retry with a long cooldown (10 minutes) holds nothing", () => {
     orch.registerWorker(worker("w"));
     const p = project("game", CHAIN);

@@ -7,6 +7,17 @@ import type { Task } from "@aicrew/persistence";
  */
 export const RETRY_HOLD_WINDOW_MS = 60_000;
 
+/**
+ * Cap of the backoff before a retry on the generic failure path (implementation bug, failed studio
+ * validation, invalid output, timeout, test defect, conflict). Provider outages, rate limits, credentials
+ * and environment failures have their own waits; `dependency_failure` and `unknown` keep the long backoff
+ * (up to 10 minutes), because an external outage can last minutes. The cap
+ * keeps every such backoff (cap +20 % jitter = 54 s) inside RETRY_HOLD_WINDOW_MS, so a retry that outranks
+ * the waiting work always keeps its slot: with a longer backoff (71 s observed on a third attempt) the freed
+ * slot went to lower-priority work and the user-requested retry waited a whole task (tens of minutes).
+ */
+export const RETRY_BACKOFF_CAP_SECONDS = 45;
+
 const DONE = new Set(["COMPLETED", "CANCELLED"]);
 
 /**

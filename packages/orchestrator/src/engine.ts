@@ -52,7 +52,7 @@ import type { Catalog } from "./catalog.ts";
 import { ProjectMemory } from "./memory.ts";
 import { effectiveProviderPrefs, routeProvider, routingContext } from "./routing.ts";
 import { isEffectiveReplan, keptChain, keptOnReplan, keptTargetIds, systemPrompt, taskPrompt } from "./prompts.ts";
-import { compareLeaseRank, criticalPathWeights, RETRY_HOLD_WINDOW_MS } from "./scheduling.ts";
+import { compareLeaseRank, criticalPathWeights, RETRY_BACKOFF_CAP_SECONDS, RETRY_HOLD_WINDOW_MS } from "./scheduling.ts";
 import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
 import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
 
@@ -61,6 +61,8 @@ const WORK_TYPES: TaskType[] = ["implement", "repair", "conflict", "docs", "revi
 const ACTIVE: TaskStatus[] = ["READY", "QUEUED", "RUNNING", "RETRYING"];
 const TERMINAL: TaskStatus[] = ["COMPLETED", "CANCELLED", "BLOCKED"];
 const PROVIDER_FAILURES = new Set(["rate_limited", "provider_failure", "infrastructure_failure"]);
+/** Failure classes whose retry keeps the long backoff (external outages may last minutes). */
+const LONG_BACKOFF_CLASSES = new Set<string>(["dependency_failure", "unknown"]);
 /** Task types a replan never replaces (project set-up and planning itself). */
 const NOT_REPLACED: TaskType[] = ["bootstrap", "analysis", "architecture", "planning", "preview"];
 /** While planning runs, only these statuses count as "live" and hold back other work of the project. */
@@ -2483,7 +2485,9 @@ export class Orchestrator {
       this.blockTask(task, `Failed ${task.attempts} attempts (${cls}). Last error: ${truncateMiddle(error, 1500)}`);
       return;
     }
-    const delay = backoffMs(task.attempts, 15, 2, 600);
+    // Capped inside the slot-hold window, so an outranking retry keeps its slot instead of losing it to
+    // lower-ranked work; external causes (a registry outage) and unknown failures keep the long backoff.
+    const delay = backoffMs(task.attempts, 15, 2, LONG_BACKOFF_CLASSES.has(cls) ? 600 : RETRY_BACKOFF_CAP_SECONDS);
     const input: Record<string, unknown> = { ...task.input };
     delete input.resume;
     if (c.output && typeof (c.output as Record<string, unknown>).validationOutput === "string") input.validationOutput = (c.output as Record<string, unknown>).validationOutput;
