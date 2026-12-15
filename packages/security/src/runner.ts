@@ -168,6 +168,56 @@ export async function reapTagged(tag: string, graceMs = 2000): Promise<number> {
   return pids.length;
 }
 
+/** PIDs of all live descendants of `root` (by parent PID; empty on Windows or when `ps` fails). */
+function descendantPids(root: number): Promise<number[]> {
+  if (platform() === "win32") return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const ps = spawn("ps", ["-A", "-o", "pid=,ppid="], { stdio: ["ignore", "pipe", "ignore"] });
+    let out = "";
+    ps.stdout.on("data", (c: Buffer) => (out += c.toString("utf8")));
+    ps.on("error", () => resolve([]));
+    ps.on("close", () => {
+      const children = new Map<number, number[]>();
+      for (const line of out.split("\n")) {
+        const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+        if (pid && ppid && pid !== ps.pid) children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+      }
+      const found: number[] = [];
+      const queue = [root];
+      while (queue.length) {
+        for (const pid of children.get(queue.shift()!) ?? []) {
+          if (found.includes(pid)) continue;
+          found.push(pid);
+          queue.push(pid);
+        }
+      }
+      resolve(found);
+    });
+  });
+}
+
+/**
+ * Terminates everything `root` started (descendants and processes carrying `tag`) but not `root` itself
+ * (SIGTERM, then SIGKILL). `stillWanted` is asked after the process listing and before any signal.
+ * Returns how many were found.
+ */
+export async function reapChildren(root: number, tag: string, stillWanted: () => boolean = () => true, graceMs = 2000): Promise<number> {
+  const pids = [...new Set([...(await descendantPids(root)), ...(await taggedPids(tag))])].filter((p) => p !== root && p !== process.pid);
+  if (!stillWanted()) return 0;
+  const signal = (sig: NodeJS.Signals) => {
+    for (const pid of pids) {
+      try {
+        process.kill(pid, sig);
+      } catch {
+        /* already gone */
+      }
+    }
+  };
+  signal("SIGTERM");
+  if (pids.length) setTimeout(() => signal("SIGKILL"), graceMs).unref();
+  return pids.length;
+}
+
 export function killTree(child: ChildProcess, signal: NodeJS.Signals = "SIGTERM"): void {
   if (!child.pid) return;
   try {

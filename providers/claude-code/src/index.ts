@@ -9,6 +9,7 @@ import {
   DEFAULT_ALLOWED_DOMAINS,
   JsonLineParser,
   spawnCli,
+  type SpawnedCli,
   type AgentExecutionRequest,
   type AgentExecutionResult,
   type AIProvider,
@@ -41,8 +42,8 @@ export class ClaudeCodeProvider implements AIProvider {
   private running = new Map<string, ChildProcess>();
   private stats = { executions: 0, succeeded: 0, failed: 0, inputTokens: 0, outputTokens: 0 };
 
-  private opts: { binary?: string; allowPaidApi?: boolean; allowedDomains?: string[] };
-  constructor(opts: { binary?: string; allowPaidApi?: boolean; allowedDomains?: string[] } = {}) {
+  private opts: { binary?: string; allowPaidApi?: boolean; allowedDomains?: string[]; lingerMs?: number };
+  constructor(opts: { binary?: string; allowPaidApi?: boolean; allowedDomains?: string[]; lingerMs?: number } = {}) {
     this.opts = opts;
   }
 
@@ -188,15 +189,24 @@ export class ClaudeCodeProvider implements AIProvider {
     let sessionId: string | null = null;
     let lastText = "";
     let toolEvents = 0;
+    let proc: SpawnedCli | null = null;
+    // The result belongs to the latest answer: cleared as soon as the agent starts another turn.
+    let resultCurrent = false;
+    let answerId: unknown = null;
+    const hasResult = () => resultCurrent;
     const emit = req.onEvent ?? (() => {});
 
     const parser = new JsonLineParser(
       (o) => {
         const type = o.type as string;
+        // Progress events of a hung background command are not agent work and must not prolong the wait.
+        if (type === "assistant" || type === "user" || (type === "system" && (o.subtype === "init" || o.subtype === "api_retry"))) proc?.activity();
         if (type === "system" && o.subtype === "init") {
+          resultCurrent = false;
           sessionId = (o.session_id as string) ?? sessionId;
           emit({ stream: "system", text: `session ${sessionId} model=${String(o.model ?? "")}` });
         } else if (type === "assistant") {
+          resultCurrent = false;
           const content = ((o.message as Record<string, unknown>)?.content ?? []) as Array<Record<string, unknown>>;
           for (const c of content) {
             if (c.type === "text" && typeof c.text === "string") {
@@ -204,6 +214,11 @@ export class ClaudeCodeProvider implements AIProvider {
               emit({ stream: "stdout", text: c.text });
             } else if (c.type === "tool_use") {
               toolEvents++;
+              // StructuredOutput is the final answer (--json-schema); any other tool means the agent goes on.
+              if (c.name === "StructuredOutput") {
+                answerId = c.id;
+                proc?.answered(hasResult);
+              } else proc?.working();
               const input = c.input as Record<string, unknown>;
               const brief = input?.command ?? input?.file_path ?? input?.pattern ?? input?.path ?? "";
               emit({ stream: "tool", text: `${String(c.name)} ${String(brief).slice(0, 300)}` });
@@ -211,10 +226,14 @@ export class ClaudeCodeProvider implements AIProvider {
           }
         } else if (type === "user") {
           const content = ((o.message as Record<string, unknown>)?.content ?? []) as Array<Record<string, unknown>>;
-          for (const c of content)
+          for (const c of content) {
+            if (c.type === "tool_result" && c.is_error && answerId && c.tool_use_id === answerId) proc?.working(); // rejected answer: the agent tries again
             if (c.type === "tool_result" && c.is_error) emit({ stream: "tool", text: `tool error: ${String(typeof c.content === "string" ? c.content : JSON.stringify(c.content)).slice(0, 400)}` });
+          }
         } else if (type === "result") {
           final = o;
+          resultCurrent = true;
+          proc?.answered(hasResult);
           sessionId = (o.session_id as string) ?? sessionId;
         }
       },
@@ -236,7 +255,7 @@ export class ClaudeCodeProvider implements AIProvider {
         if (unsandboxed.length) emit({ stream: "system", text: `MCP servers without OS sandbox: ${unsandboxed.join(", ")}` });
         if (dropped.length) emit({ stream: "system", text: `MCP sandbox: not granting read access to ${dropped.join(", ")} (protected location)` });
       }
-      const proc = spawnCli({
+      proc = spawnCli({
         file: this.bin,
         args: this.buildArgs(req, sysFile, mcpFile),
         cwd: req.cwd,
@@ -246,6 +265,8 @@ export class ClaudeCodeProvider implements AIProvider {
         signal: req.signal,
         onStdout: (t) => parser.push(t),
         onStderr: (t) => emit({ stream: "stderr", text: t }),
+        lingerMs: this.opts.lingerMs,
+        onLeftoversStopped: (n) => emit({ stream: "system", text: `stopped ${n} background process(es) the agent left running after its final answer` }),
       });
       this.running.set(req.executionId, proc.child);
       res = await proc.done;
@@ -281,7 +302,7 @@ export class ClaudeCodeProvider implements AIProvider {
       this.stats.failed++;
       return { status: "failed", output: null, text: lastText, sessionId, failureClass: "timeout", error: `Claude Code timed out after ${Math.round(req.timeoutMs / 60000)} min`, retryAfterMs: null, usage, durationMs };
     }
-    if (!f || f.is_error || res.code !== 0) {
+    if (!f || f.is_error || (res.code !== 0 && !res.endedAfterResult)) {
       const errText = redact([f?.result, f?.subtype, res.stderr.slice(-4000), res.code !== 0 ? `exit ${res.code}` : ""].filter(Boolean).join("\n"));
       // The CLI's own error (not the agent's text): a non-success result subtype or stderr, before any tool use.
       const cliError = `${f && f.subtype !== "success" ? String(f.result ?? "") : ""}\n${res.stderr.slice(-4000)}`;

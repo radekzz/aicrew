@@ -432,8 +432,12 @@ describe("engine projects: the studio runs the tooling", () => {
     const node = taskPrompt({ ...base, project: project("nodejs"), task: task("implement") });
     expect(node).not.toContain("ENGINE TOOLING");
     expect(node).toContain("`incomplete` lists only work you did NOT finish");
-    // Not for non-code tasks.
-    expect(taskPrompt({ ...base, project: project("unity"), task: task("review") })).not.toContain("ENGINE TOOLING");
+    // Reviewers are told not to start the editor or a built game, without the coding instructions; other tasks get no note.
+    const review = taskPrompt({ ...base, project: project("unity"), task: task("review") });
+    expect(review).toContain("built players/games cannot run inside your sandbox. Do NOT start them");
+    expect(review).not.toContain("Write the code, tests and scripts");
+    expect(taskPrompt({ ...base, project: project("nodejs"), task: task("review") })).not.toContain("ENGINE TOOLING");
+    expect(taskPrompt({ ...base, project: project("unity"), task: task("architecture") })).not.toContain("ENGINE TOOLING");
   });
 
   it("a retry without new changes still delivers the commits earlier attempts left on the task branch", () => {
@@ -441,6 +445,116 @@ describe("engine projects: the studio runs the tooling", () => {
     expect(deliveredCommit(null, ["a.cs"], "head")).toBe("head");
     expect(deliveredCommit(null, [], "head")).toBeNull();
   });
+});
+
+describe("Claude Code leftovers after the final answer", () => {
+  // A fake `claude` that answers while a background command it started never ends.
+  async function run(resultBeforeExit: boolean) {
+    const dir = mkdtempSync(join(tmpdir(), "aicrew-linger-"));
+    const bin = join(dir, "claude");
+    const pidFile = join(dir, "child.pid");
+    writeFileSync(
+      bin,
+      `#!${process.execPath}
+const { spawn } = require("node:child_process");
+const out = (o) => console.log(JSON.stringify(o));
+const result = () => out({ type: "result", subtype: "success", is_error: false, session_id: "s", result: "ok", structured_output: { ok: true } });
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+out({ type: "assistant", message: { content: [{ type: "tool_use", name: "StructuredOutput", input: {} }] } });
+if (${resultBeforeExit}) result();
+child.on("exit", () => { if (!${resultBeforeExit}) result(); process.exit(0); });
+`,
+    );
+    chmodSync(bin, 0o755);
+    const events: AgentStreamEvent[] = [];
+    try {
+      const r = await new ClaudeCodeProvider({ binary: bin, lingerMs: 300 }).execute({
+        executionId: "linger", cwd: dir, mode: "structured", systemPrompt: "s", prompt: "p", outputSchema: { type: "object" }, model: null,
+        timeoutMs: 25_000, allowNetwork: false, resumeSessionId: null, onEvent: (e: AgentStreamEvent) => events.push(e),
+      });
+      return { r, events, childPid: Number(readFileSync(pidFile, "utf8")) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it.skipIf(process.platform === "win32")("a hung background process is stopped and the answer is kept, not held until the timeout", async () => {
+    for (const resultBeforeExit of [false, true]) {
+      const { r, events, childPid } = await run(resultBeforeExit);
+      expect(r.status).toBe("succeeded");
+      expect(r.output).toEqual({ ok: true });
+      expect(alive(childPid)).toBe(false);
+      expect(events.some((e) => e.stream === "system" && /background process/.test(e.text))).toBe(true);
+    }
+  }, 60_000);
+
+  /** Runs a fake `claude` whose body can use out(), so(id), result(v), sleep(ms) and a background child `bg`. */
+  async function script(body: string) {
+    const dir = mkdtempSync(join(tmpdir(), "aicrew-linger-"));
+    const bin = join(dir, "claude");
+    writeFileSync(
+      bin,
+      `#!${process.execPath}
+const { spawn } = require("node:child_process");
+const out = (o) => console.log(JSON.stringify(o));
+const use = (name, id) => out({ type: "assistant", message: { content: [{ type: "tool_use", name, id, input: {} }] } });
+const text = (t) => out({ type: "assistant", message: { content: [{ type: "text", text: t }] } });
+const result = (v) => out({ type: "result", subtype: "success", is_error: false, session_id: "s", result: "ok", structured_output: { v } });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+require("node:fs").writeFileSync("cli.pid", String(process.pid));
+(async () => { ${body} })();
+`,
+    );
+    chmodSync(bin, 0o755);
+    try {
+      const r = await new ClaudeCodeProvider({ binary: bin, lingerMs: 200 }).execute({
+        executionId: "linger", cwd: dir, mode: "structured", systemPrompt: "s", prompt: "p", outputSchema: { type: "object" }, model: null,
+        timeoutMs: 20_000, allowNetwork: false, resumeSessionId: null,
+      });
+      return { r, cliPid: Number(readFileSync(join(dir, "cli.pid"), "utf8")) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it.skipIf(process.platform === "win32")("a CLI that never exits after its result is stopped and its result is used", async () => {
+    const { r, cliPid } = await script(`use("StructuredOutput", "a"); result("only"); setInterval(() => {}, 1000);`);
+    expect(r.status).toBe("succeeded");
+    expect(r.output).toEqual({ v: "only" });
+    expect(alive(cliPid)).toBe(false);
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")("an agent that goes on after its answer is not interrupted and its latest answer counts", async () => {
+    // Text only, for longer than every wait (200 ms + 5 x 200 ms).
+    const texts = await script(`use("StructuredOutput", "a"); result("first"); for (let i = 0; i < 20; i++) { text("thinking " + i); await sleep(100); } use("StructuredOutput", "b"); result("second"); process.exit(0);`);
+    expect(texts.r.output).toEqual({ v: "second" });
+    // A newer answer whose result is late: the older result is never used instead.
+    const late = await script(`use("StructuredOutput", "a"); result("first"); use("Bash", "t"); use("StructuredOutput", "b"); await sleep(2500); result("second"); process.exit(0);`);
+    expect(late.r.output).toEqual({ v: "second" });
+    // A rejected answer: the agent's background work is left alone while it tries again.
+    const rejected = await script(`const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "ignore" }); use("StructuredOutput", "a"); out({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "a", is_error: true, content: "schema" }] } }); await sleep(1000); const kept = bg.exitCode === null && bg.signalCode === null; use("StructuredOutput", "b"); result(kept); process.exit(0);`);
+    expect(rejected.r.output).toEqual({ v: true });
+  }, 60_000);
+
+  it.skipIf(process.platform === "win32")("progress reports of a hung background command do not prolong the wait", async () => {
+    const { r } = await script(`const bg = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); setInterval(() => out({ type: "system", subtype: "task_progress" }), 50); bg.on("exit", () => process.exit(0)); use("StructuredOutput", "a"); result("x");`);
+    expect(r.status).toBe("succeeded");
+    expect(r.output).toEqual({ v: "x" });
+  }, 30_000);
+
+  it.skipIf(process.platform === "win32")("a CLI that failed after its result stays failed while a leftover holds its output open", async () => {
+    const { r } = await script(`const env = { PATH: process.env.PATH }; spawn(process.execPath, ["-e", "setTimeout(() => {}, 3000)"], { detached: true, env, stdio: ["ignore", "inherit", "ignore"] }).unref(); use("StructuredOutput", "a"); result("x"); await sleep(50); process.exit(1);`);
+    expect(r.status).toBe("failed");
+  }, 30_000);
 });
 
 describe("Claude Code resume fallback", () => {

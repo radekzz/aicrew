@@ -302,7 +302,7 @@ export function taskPrompt(inp: PromptInputs): string {
     ? "\n\nReport fields: `incomplete` lists only work you did NOT finish (it fails the attempt). Checks you could not run yourself go into `verificationPending` instead; the studio runs the project's checks independently after your turn. `needsUserDecision` lists, one question each, findings or requirements you cannot resolve without a decision by the user (e.g. two requirements contradict, or a finding asks for something the assignment forbids); leave it empty otherwise. A non-empty list stops the task and asks the user, so never use it for work you could do yourself."
     : "";
   const gitRule = GIT_RULE_TYPES.includes(task.type) ? `\n\n${STUDIO_GIT_RULE}` : "";
-  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit + reportRule + gitRule + (code ? studioToolingNote(project.adapter) : "") });
+  sections.push({ title: "Deliverable", priority: 0, content: deliverable(task) + limit + reportRule + gitRule + (code ? studioToolingNote(project.adapter) : REVIEW_TYPES.includes(task.type) ? reviewToolingNote(project.adapter) : "") });
   return packContext(sections, CONTEXT_BUDGET);
 }
 
@@ -324,10 +324,19 @@ export function studioToolingNote(adapter: string | null): string {
   return [
     "",
     "",
-    `ENGINE TOOLING: the ${tool} cannot run inside your sandbox (its preference, licence and cache folders are read-only there). Do NOT try to start it, and do not work around the sandbox.`,
+    `ENGINE TOOLING: the ${tool} cannot run inside your sandbox (its preference, licence and cache folders are read-only there). Do NOT try to start it or a built player/game (also not through project scripts such as e2e or build scripts), and do not work around the sandbox.`,
     `After your turn the studio itself runs the project's defined install, build, test, lint and e2e commands with the ${tool} outside your sandbox. If any fails, you get its output on the next attempt ("Studio validation of your previous attempt failed") and fix the cause.`,
     "Write the code, tests and scripts so these commands work; you may run tooling that does not need the engine. List the engine checks you could not run in `verificationPending`, NOT in `incomplete`.",
   ].join("\n");
+}
+
+const REVIEW_TYPES: string[] = ["review", "security-review", "visual-review", "acceptance"];
+
+/** Reviewers of engine projects read the studio's results; a player started in their sandbox only hangs. */
+export function reviewToolingNote(adapter: string | null): string {
+  if (!isStudioVerifiedAdapter(adapter)) return "";
+  const tool = TOOL_NAMES[adapter as string] ?? adapter;
+  return `\n\nENGINE TOOLING: the ${tool} and built players/games cannot run inside your sandbox. Do NOT start them, also not through project scripts (e2e, build, test). The studio runs the build, tests and e2e itself; judge them by its results and logs, and name what stays unverified.`;
 }
 
 function deliverable(task: Task): string {
