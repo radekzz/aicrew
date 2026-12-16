@@ -275,6 +275,43 @@ describe("workflow progression never stalls (review regressions)", () => {
     expect(store.getTaskByKey(p.id, "feat-int2")).toBeTruthy();
   });
 
+  it.each(["retry", "resume"] as const)("a task blocked by its review gets the open findings on %s, and a later rejection creates a new repair", (how) => {
+    const p = inImplementation();
+    const finding = (title: string) => ({ severity: "major", file: "a.js", line: 1, title, description: "d", evidence: "e", suggestion: "s", blocking: true });
+    const reject = (key: string, title: string) => {
+      const l = leaseKey(key);
+      orch.complete(l.executionId, completion(l.leaseToken, { approve: false, summary: "no", findings: [finding(title)] }));
+    };
+    const work = (key: string) => {
+      const l = leaseKey(key);
+      orch.complete(l.executionId, completion(l.leaseToken, report));
+      return l;
+    };
+    orch.updateSettings(p.id, { autonomy: { maxReviewCycles: 2 } });
+    orch.addTask(p, { key: "feat", type: "implement", title: "Feature" });
+    // Other open work: a project with only blocked work is replanned instead.
+    orch.addTask(p, { key: "other", type: "implement", title: "Other", requiredCaps: ["unity"] });
+    work("feat");
+    reject("feat-review1", "First problem");
+    work("feat-fix1");
+    reject("feat-review2", "Second problem");
+    const feat = store.getTaskByKey(p.id, "feat")!;
+    expect(feat.status).toBe("BLOCKED");
+
+    if (how === "retry") orch.retryTask(feat.id);
+    else {
+      store.updateProject(p.id, { status: "blocked", blocker: "feat" });
+      orch.resumeProject(p.id);
+    }
+    const prompt = work("feat").agent!.prompt;
+    expect(prompt).toContain("Second problem");
+    expect(prompt).not.toContain("First problem"); // resolved by the second review
+    reject("feat-review3", "Third problem");
+    expect(store.getTaskByKey(p.id, "feat-fix2")).toMatchObject({ type: "repair" });
+    expect(work("feat-fix2").agent!.prompt).toContain("Third problem");
+    expect(store.getTaskByKey(p.id, "feat-review4"), "the repair is reviewed again").toBeTruthy();
+  });
+
   it("resuming a project blocked in verification starts a fresh quality cycle (B2)", () => {
     const p = inImplementation();
     store.updateProject(p.id, { phase: "QUALITY", status: "blocked", blocker: "gates keep failing", counters: { qualityCycles: 4, acceptanceCycles: 0, fingerprints: { x: 3 } } });

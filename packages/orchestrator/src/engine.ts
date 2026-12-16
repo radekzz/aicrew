@@ -1835,8 +1835,11 @@ export class Orchestrator {
             this.blockTask(this.mustTask(target.id), `Review still blocking after ${cycles} repair cycles: ${blocking.map((b) => b.title).join("; ")}`);
             return;
           }
+          // Count existing repairs: reviewCycles restarts on a retry or resume, and a reused key would
+          // return the finished repair, so nothing would run and the target would wait forever.
+          const n = this.store.listTasks(p.id).filter((t) => t.type === "repair" && t.input.targetTaskId === target.id).length + 1;
           const repair = this.addTask(p, {
-            key: `${target.key}-fix${cycles}`,
+            key: `${target.key}-fix${n}`,
             type: "repair",
             title: `Address review findings for ${target.key}`,
             description: `Fix the blocking review findings for task "${target.title}".\n\nOriginal task description:\n${target.description}`,
@@ -2622,6 +2625,9 @@ export class Orchestrator {
       question: i.question,
       attachments: i.attachments.map((a) => ({ name: a.name, content: this.store.getDoc(p.id, a.path) ?? "" })),
     }));
+    // A task blocked by its review and then retried runs itself again (no repair task carries the findings).
+    const open = ["implement", "docs"].includes(task.type) ? this.store.listFindings(p.id).filter((f) => f.taskId === task.id && f.source === "review" && f.status === "open" && f.blocking) : [];
+    if (open.length) task = { ...task, input: { ...task.input, findings: open } };
     return { project: p, task, docs, criteria: this.store.listCriteria(p.id), tasks: this.store.listTasks(p.id), previousFailures: prev, references: refs, lessons, userInputs };
   }
 
