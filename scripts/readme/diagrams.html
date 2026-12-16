@@ -1,0 +1,79 @@
+<!doctype html>
+<!-- Source of docs/images/overview.png and task-loop.png. Render with: pnpm readme:images diagrams -->
+<html lang="en">
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #070b13; width: 1400px; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #e3e9f3; -webkit-font-smoothing: antialiased; }
+  .fig { position: relative; width: 1400px; background-color: #070b13; background-image: linear-gradient(rgb(56 189 248 / .04) 1px, transparent 1px), linear-gradient(90deg, rgb(56 189 248 / .04) 1px, transparent 1px); background-size: 40px 40px; overflow: hidden; }
+  #overview { height: 690px; }
+  #task-loop { height: 560px; }
+  h1 { position: absolute; left: 70px; top: 48px; font-size: 52px; line-height: 1.1; letter-spacing: -.025em; font-weight: 750; }
+  .sub { position: absolute; left: 72px; top: 116px; font-size: 24px; color: #9aa8bf; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .box { position: absolute; border: 2px solid #2f4162; border-radius: 12px; background: #0e1624; padding: 18px 20px; }
+  .box b { display: block; font-size: 23px; font-weight: 650; letter-spacing: -.01em; }
+  .box span { display: block; margin-top: 6px; font-size: 18px; line-height: 1.35; color: #9aa8bf; }
+  .zone { position: absolute; border: 2px dashed #38bdf8; border-radius: 18px; background: rgb(56 189 248 / .045); }
+  .zone > i, .lbl { position: absolute; font-style: normal; font-size: 18px; color: #38bdf8; white-space: nowrap; }
+  .zone > i { left: 22px; top: 16px; font-weight: 600; }
+  .you { border-color: #e3e9f3; }
+  .ok { border-color: #34d399; } .ok b { color: #6ee7b7; }
+  .ai { border-color: #38bdf8; }
+  .real { border-color: #a78bfa; }
+  .lbl { color: #fbbf24; text-align: center; }
+  .key { position: absolute; left: 72px; display: flex; gap: 40px; font-size: 19px; color: #c3cddd; }
+  .key span::before { content: ""; display: inline-block; width: 15px; height: 15px; border-radius: 4px; margin-right: 11px; vertical-align: -1px; background: var(--c); }
+</style>
+
+<section class="fig" id="overview">
+  <h1>Describe it. The crew builds it.</h1>
+  <p class="sub">AICrew Studio runs a team of AI agents on your own computer.</p>
+  <svg viewBox="0 0 1400 690" fill="none">
+    <defs>
+      <marker id="w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="#8ea0bd" /></marker>
+      <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10z" fill="#fbbf24" /></marker>
+    </defs>
+    <g transform="translate(0 -50)" stroke="#8ea0bd" stroke-width="2.5" marker-end="url(#w)">
+      <path d="M270 420H342" />
+      <path d="M532 420H562" />
+      <path d="M760 420H812" />
+      <path d="M1002 420H1074" />
+    </g>
+    <path transform="translate(0 -50)" d="M907 490V560Q907 578 889 578H690Q672 578 672 560V540" stroke="#fbbf24" stroke-width="2.5" marker-end="url(#a)" />
+  </svg>
+  <div class="box you" style="left:70px;top:300px;width:200px;height:140px"><b>You</b><span>write what you want in plain words</span></div>
+  <div class="zone" style="left:310px;top:170px;width:724px;height:420px"><i>AICrew Studio, on your computer</i></div>
+  <div class="box ai" style="left:344px;top:300px;width:188px;height:140px"><b>Plan</b><span>goals, design and a list of tasks</span></div>
+  <div class="box ai" style="left:588px;top:274px;width:194px;height:76px;opacity:.45"></div>
+  <div class="box ai" style="left:576px;top:286px;width:194px;height:76px;opacity:.7"></div>
+  <div class="box ai" style="left:564px;top:300px;width:194px;height:188px"><b>Build</b><span>several agents work at once, each on its own copy; another agent reviews</span></div>
+  <div class="box real" style="left:814px;top:300px;width:188px;height:140px"><b>Check</b><span>real builds, tests and a browser</span></div>
+  <div class="lbl" style="left:690px;top:538px;width:200px">a check failed: repair it</div>
+  <div class="box ok" style="left:1076px;top:300px;width:254px;height:140px"><b>Finished project</b><span>code in a Git repository, with a report of what was checked</span></div>
+  <div class="key" style="top:624px"><span style="--c:#38bdf8">done by AI agents (Claude Code, Codex)</span><span style="--c:#a78bfa">done by the studio itself, without AI</span></div>
+</section>
+
+<section class="fig" id="task-loop">
+  <h1>Nobody approves their own work</h1>
+  <p class="sub">Every task goes through the same steps before it becomes part of the project.</p>
+  <svg viewBox="0 0 1400 560" fill="none">
+    <g stroke="#8ea0bd" stroke-width="2.5" marker-end="url(#w)">
+      <path d="M308 290H376" />
+      <path d="M616 290H684" />
+      <path d="M924 290H992" />
+    </g>
+    <g stroke="#fbbf24" stroke-width="2.5" marker-end="url(#a)">
+      <path d="M496 362V402Q496 420 478 420H240Q222 420 222 402V364" />
+      <path d="M804 362V442Q804 460 786 460H176Q158 460 158 442V364" />
+    </g>
+  </svg>
+  <div class="box ai" style="left:70px;top:218px;width:238px;height:144px"><b>1. Build</b><span>An agent writes the code and its tests.</span></div>
+  <div class="box real" style="left:378px;top:218px;width:238px;height:144px"><b>2. Test</b><span>The studio runs the build and the tests.</span></div>
+  <div class="box ai" style="left:686px;top:218px;width:238px;height:144px"><b>3. Review</b><span>A separate agent session reads the change.</span></div>
+  <div class="box ok" style="left:994px;top:218px;width:336px;height:144px"><b>4. Merge</b><span>The change joins the project only if the combined version passes too.</span></div>
+  <div class="lbl" style="left:250px;top:388px;width:220px">tests failed</div>
+  <div class="lbl" style="left:520px;top:428px;width:260px">reviewer found a problem</div>
+  <div class="key" style="top:500px"><span style="--c:#38bdf8">done by AI agents</span><span style="--c:#a78bfa">done by the studio itself, without AI</span></div>
+</section>
+</html>

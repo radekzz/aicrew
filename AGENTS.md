@@ -21,6 +21,7 @@ pnpm run setup        # creates ~/.aicrew/config.json (tokens), DB, checks tools
 pnpm typecheck        # tsc for backend + dashboard
 pnpm test             # vitest (unit + integration + e2e that do not need AI)
 pnpm studio:start     # control plane + local worker + dashboard
+pnpm readme:images    # records docs/images again (scripted demo project; add "diagrams" for the diagrams only)
 ```
 
 ## Architecture rules

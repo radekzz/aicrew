@@ -1,12 +1,53 @@
 # AICrew Studio
 
-An autonomous, local-first AI software studio. Give it an assignment ("build a responsive task manager with authentication and Kanban boards", "fix the defects in this repository", "make a small Unity game") and a team of AI agents analyses it, designs the architecture, plans a task graph, implements in parallel git worktrees, reviews every change independently, runs real builds/tests/browsers, repairs what fails, verifies acceptance criteria with evidence and delivers the repository with reports.
+<p align="center">
+  <img src="docs/images/overview.png" alt="You write what you want in plain words. AICrew Studio, on your computer, plans it, several AI agents build it at once and review each other's work, the studio checks it with real builds, tests and a browser, and failed checks are repaired. You get a finished project in a Git repository with a report." width="100%">
+</p>
 
-- **Uses your subscriptions, not paid APIs** - drives the official Claude Code and Codex CLIs (plus optional Ollama/OpenCode). API keys are never used.
-- **Durable** - all state in SQLite; stop and restart at any time.
-- **Distributed** - one lightweight control plane (~130 MB RAM), any number of worker machines with different capabilities (Xcode, Android, Unity, …).
-- **Evidence-based** - quality gates are `passed / failed / not_applicable / not_executed / blocked` from real command output and screenshots, never self-reported.
-- **Sandboxed** - project commands in an OS sandbox, credentials hidden, no publishing/deploying/purchasing without you.
+AICrew Studio turns a written assignment into a working software project. You describe what you want. A team of AI agents plans it, writes the code and reviews each other's work, while the studio runs the real builds and tests and sends failures back for repair.
+
+It works with the Claude Code and Codex subscriptions you already have. It never uses paid API keys.
+
+## How it works
+
+**1. You describe the project.** A name and a few sentences are enough. You can also point it at an existing repository, or ask for a small Unity game.
+
+<p align="center">
+  <img src="docs/images/new-project.png" alt="New project window with a project name and a two-line assignment for a task board." width="100%">
+</p>
+
+**2. The crew plans and builds it.** One agent turns your text into goals that can be checked, another designs the solution, and a planner splits it into tasks. Tasks that don't depend on each other run at the same time. You can watch, pause or add a new wish at any moment.
+
+<p align="center">
+  <img src="docs/images/mission-control.png" alt="Mission control: a graph of tasks, some completed and three running at the same time, with the agents working on them listed on the right." width="100%">
+</p>
+
+**3. Every change is tested and reviewed.** The agent that wrote the code never approves it.
+
+<p align="center">
+  <img src="docs/images/task-loop.png" alt="Steps of one task: an agent builds, the studio tests, a separate agent reviews, then the change is merged. Failed tests or a problem found by the reviewer send the task back to the build step." width="100%">
+</p>
+
+**4. The whole project is checked.** The studio builds it, runs all tests and, for web apps, opens it in a browser on phone, tablet and desktop sizes. Below, the first round found that the app did not fit on a phone. It was repaired and the second round passed.
+
+<p align="center">
+  <img src="docs/images/quality-center.png" alt="Quality center after two rounds: every check that applies has passed, with its result next to it." width="100%">
+</p>
+
+**5. You get the result.** A Git repository on your disk with the code, tests and README, and a report that says what was checked and how. If a check could not run, the report says so.
+
+<p align="center">
+  <img src="docs/images/result.png" alt="The finished task board in desktop and phone size, photographed by the studio." width="100%">
+</p>
+
+<sub>The screenshots show a small demo project. Its agents follow a script so the pictures can be recorded again without an AI subscription. The Git work, builds, tests and browser checks in them are real.</sub>
+
+## Good to know
+
+- **Runs on your machine.** Projects stay on your disk. The agents send what they work on to the AI service you signed in to.
+- **Survives restarts.** Progress is saved all the time. Stop the studio, start it later and it continues.
+- **Keeps agents contained.** On macOS, project commands run in a sandbox that hides your passwords and keys. The Linux sandbox has not been tested on a real machine yet, and Windows has none. Nothing is published, deployed or bought without you. See [docs/security.md](docs/security.md).
+- **Can use more computers.** One computer runs the studio and others can join as workers, for example a Mac with Xcode.
 
 ## Quick start
 
