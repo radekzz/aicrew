@@ -48,6 +48,13 @@ Honest list of what is limited, unverified or blocked. "Unverified" means implem
 - Because Codex agent commands have no network, a Codex implementation task cannot install new dependencies itself; the worker installs them afterwards (validation), so the agent may not be able to run tests that need a just-added package.
 - The dashboard keeps the admin token in browser storage; anyone with access to that browser profile can use the studio.
 
+## Remote access and autostart
+
+- The LaunchAgent from `docs/remote-access.md` was verified on macOS 26: start, crash recovery, graceful restart and stop. Starting it by a real logout and login, and an agent task running under it, are **unverified**.
+- The responsive dashboard was checked in a browser at phone sizes (320-844 px) with simulated touch; its layout was not checked on a real phone.
+- With autostart the studio log contains the dashboard address including the admin token (file mode 600) and is not rotated.
+- There is no ready-made autostart for Linux or Windows.
+
 ## MCP servers
 
 - Only Claude Code sessions receive MCP servers. Codex supports MCP too, but its exec mode with the studio's sandbox flags is unverified, so Codex/OpenCode/Ollama tasks run without MCP tools.

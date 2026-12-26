@@ -58,7 +58,7 @@ Studio git commands (commit, diff, merge) run outside the sandbox, inside worktr
 
 - The dashboard/API requires the **admin token**; workers use a separate **worker token**. Tokens are 32 random bytes, stored in `~/.aicrew/config.json` with mode 600.
 - Worker endpoints reject the admin token and vice versa. Query-string tokens are accepted only for the WebSocket and artifact downloads (browsers cannot set headers there); the dashboard keeps its token in the URL fragment, which never reaches server logs.
-- Default bind address is `127.0.0.1`. For distributed mode bind to the LAN interface and preferably enable TLS (`STUDIO_TLS_CERT`, `STUDIO_TLS_KEY`) or use a VPN/SSH tunnel.
+- Default bind address is `127.0.0.1`. For distributed mode bind to the LAN interface and preferably enable TLS (`STUDIO_TLS_CERT`, `STUDIO_TLS_KEY`) or use a VPN/SSH tunnel. For access from a phone keep `127.0.0.1` and use `tailscale serve`, never `tailscale funnel` ([remote-access.md](remote-access.md)).
 - Request bodies are validated with Zod. Artifacts are served only from files inside the artifacts directory (written by the upload endpoint); the MIME type is derived from the file extension (never from worker metadata), with `nosniff`, a restrictive CSP and `Content-Disposition: attachment` for anything that is not an image.
 
 ### 6. Audit

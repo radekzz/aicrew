@@ -17,6 +17,7 @@ Start with `pnpm doctor`: it checks Node, git, the command sandbox, every AI pro
 | Visual checks fail with "browser not installed" | Playwright browser missing or wrong revision | `node packages/agent-runtime/node_modules/playwright-core/cli.js install chromium-headless-shell` |
 | Commands fail with "Operation not permitted" | the sandbox denied a write/read outside the workspace | expected for credentials and personal folders; for a legitimate tool cache add the directory to `cacheDirs()` in `packages/security/src/sandbox.ts` |
 | `ExperimentalWarning: SQLite` | Node marks `node:sqlite` as experimental | harmless; scripts pass `--disable-warning=ExperimentalWarning` |
+| Phone cannot reach the dashboard, autostart does not work | see the table in [remote-access.md](remote-access.md#problems) | |
 | Port 4317 in use | another studio instance | `STUDIO_PORT=4400 pnpm studio:start` |
 
 ## Logs and state

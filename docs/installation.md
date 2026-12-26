@@ -72,6 +72,10 @@ STUDIO_TLS_CERT=/path/cert.pem STUDIO_TLS_KEY=/path/key.pem STUDIO_HOST=0.0.0.0 
 
 A project's workspace lives on one worker (its *home worker*). To let several machines work on the same project, set a git remote in the project settings (`gitRemote`); workers then synchronise task branches through it.
 
+## Autostart and control from a phone
+
+See [remote-access.md](remote-access.md).
+
 ## Configuration
 
 `~/.aicrew/config.json` (created by setup) and environment variables (also read from an optional `.env` in the repository root, see `.env.example`; real environment variables win):
@@ -110,4 +114,4 @@ pnpm test         # unit + integration + e2e (no AI subscription needed: e2e use
 
 ## Uninstall
 
-Stop the studio, delete the repository and `~/.aicrew` (database, workspaces, artifacts). Nothing else is installed globally except Playwright's browser cache (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`).
+Stop the studio, remove autostart if you [set it up](remote-access.md#3-autostart-on-macos), delete the repository and `~/.aicrew` (database, workspaces, artifacts). Nothing else is installed globally except Playwright's browser cache (`~/Library/Caches/ms-playwright` or `~/.cache/ms-playwright`).

@@ -55,7 +55,7 @@ Every loop has a limit; when it is reached the task or project becomes **BLOCKED
 | Agents & skills | Create, edit, duplicate, customize, reset and delete roles and skills; lessons proposed by retrospectives (accept/reject) |
 | System | Control-plane memory and CPU, database size, sandbox status, audit log |
 
-The dashboard updates live over a WebSocket.
+The dashboard updates live over a WebSocket. It also works on phones and tablets; [remote-access.md](remote-access.md) explains how to open it from a phone.
 
 ## 4. Controls
 
