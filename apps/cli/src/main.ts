@@ -322,6 +322,11 @@ async function main(): Promise<void> {
     }
     case "start":
       return runServer(true);
+    case "remote": {
+      const { prepareRemote } = await import("./remote.ts");
+      const ready = await prepareRemote(loadConfig({ repoRoot }), { mainTs: join(repoRoot, "apps", "cli", "src", "main.ts"), nodeFlags: NODE_FLAGS, ...c });
+      process.exit(ready ? 0 : 1);
+    }
     case "server":
       return runServer(false);
     case "worker":
@@ -336,6 +341,7 @@ async function main(): Promise<void> {
   setup      create config/tokens, init database, install browser, build dashboard, diagnostics
   doctor     environment, provider and capability diagnostics
   start      standalone mode: control plane + local worker + dashboard
+  remote     before you leave: studio, Tailscale and keep-awake on, address for the phone
   server     control plane only (distributed mode)
   worker     worker only; connects to STUDIO_SERVER_URL with STUDIO_WORKER_TOKEN
   project    create | list | status | pause | resume | cancel | input | inputs`);

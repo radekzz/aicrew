@@ -103,6 +103,7 @@ The studio never runs a login or handles your credentials. The dashboard shows a
 | `pnpm run setup` | first-time setup |
 | `pnpm doctor` | diagnostics (tools, sandbox, providers, capabilities) |
 | `npm start` / `pnpm studio:start` | control plane + local worker + dashboard, opens the browser |
+| `pnpm remote` | before you leave: turns on the studio, Tailscale and keep-awake, prints the address for the phone |
 | `pnpm server:start` | control plane only (distributed mode) |
 | `pnpm worker:start` | worker only (`STUDIO_SERVER_URL`, `STUDIO_WORKER_TOKEN`) |
 | `pnpm dev` | development mode with hot reload |

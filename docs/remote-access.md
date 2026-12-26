@@ -12,14 +12,22 @@ How to keep the studio running on a Mac and control it from a phone. All command
 
 ## Before you leave the Mac
 
+```bash
+pnpm remote
+```
+
+It starts the studio if it is not running, connects Tailscale, sets up the address for the phone, keeps the Mac awake, checks the AI providers, disk space and battery, and ends with **Ready** and the address, or with a list of what is missing. You can run it again at any time. The first time you also need the phone set up: Tailscale (section 1) and the admin token (section 2).
+
+It uses autostart from section 3 when you have it. Without it, the studio runs in the background until you restart the Mac or stop it with `kill $(lsof -tiTCP:4317 -sTCP:LISTEN)`; its log is `~/.aicrew/studio.log`.
+
+The same checks by hand:
+
 1. The Mac is plugged in and its lid is open (or an external display is connected). On battery below 20 % the studio starts no new tasks.
 2. You are signed in to the Mac. A locked screen is fine.
 3. Tailscale is connected on the Mac and on the phone: `tailscale status` lists both.
 4. The studio runs: `curl -s http://127.0.0.1:4317/api/health` answers.
 5. `pnpm doctor` shows a signed-in provider, enough free disk space and no missing browser.
 6. The dashboard opens on the phone with **mobile data**, not only on the home Wi-Fi.
-
-With autostart (section 3) you only need to check these, not start anything.
 
 ## 1. Tailscale
 

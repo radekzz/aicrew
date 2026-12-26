@@ -53,6 +53,7 @@ Honest list of what is limited, unverified or blocked. "Unverified" means implem
 - The LaunchAgent from `docs/remote-access.md` was verified on macOS 26: start, crash recovery, graceful restart and stop. Starting it by a real logout and login, and an agent task running under it, are **unverified**.
 - The responsive dashboard was checked in a browser at phone sizes (320-844 px) with simulated touch; its layout was not checked on a real phone.
 - With autostart the studio log contains the dashboard address including the admin token (file mode 600) and is not rotated.
+- `pnpm remote` was verified on macOS only. It cannot sign in to Tailscale for you, and it does not check that the lid stays open.
 - There is no ready-made autostart for Linux or Windows.
 
 ## MCP servers

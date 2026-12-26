@@ -15,6 +15,7 @@
     "build": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts build-dashboard",
     "start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts start",
     "studio:start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts start",
+    "remote": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts remote",
     "server:start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts server",
     "worker:start": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts worker",
     "studio": "node --disable-warning=ExperimentalWarning apps/cli/src/main.ts",
