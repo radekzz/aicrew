@@ -9,7 +9,7 @@ responsibilities:
   - Client-side state
 preferredProviders: [claude-code, codex]
 requiredCapabilities: [nodejs]
-skills: [react, typescript, accessibility, test-driven-development, systematic-debugging]
+skills: [react, typescript, accessibility]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

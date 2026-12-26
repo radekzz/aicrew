@@ -7,7 +7,7 @@ responsibilities:
   - Game mechanics and engine integration
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: [game-design, unity, gamedev-gameplay-systems, unity-in-game-visual-review, gamedev-debugging]
+skills: [game-design, unity, gamedev-gameplay-systems]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

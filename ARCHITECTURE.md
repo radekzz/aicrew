@@ -42,7 +42,8 @@ AICrew Studio is a local-first, distributed, autonomous software-development stu
 | `packages/security` | OS sandbox (Seatbelt / bubblewrap), command policy, scrubbed environment, process control, audit hooks |
 | `packages/skills-engine` | Loading agent definitions, skills and workflow profiles from Markdown + YAML front matter |
 | `agents/` | 23 agent roles (management / engineering / quality) |
-| `skills/` | 21 reusable skills |
+| `skills/` | 50 active skills given to agents |
+| `skill-library/` | 190 complete third-party skills sorted by topic; reference only, not loaded by the studio |
 | `workflows/` | Workflow profiles (standard, prototype, thorough, game) |
 | `tests/` | unit, integration (recovery, security), e2e (full pipeline with scripted providers) |
 

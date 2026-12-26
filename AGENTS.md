@@ -36,5 +36,6 @@ pnpm readme:images    # records docs/images again (scripted demo project; add "d
 ## Adding things without touching the engine
 
 - New agent role: add a Markdown file with YAML front matter under `agents/<category>/`.
-- New skill: add `skills/<name>/SKILL.md` (front matter: name, description, version, triggers).
+- New skill: add `skills/<name>/SKILL.md` (front matter: name, description, version, triggers, roles). Keep the body under 3,000 characters (longer text is cut in the prompt; attached files do not reach the agent). An agent gets at most 5 skills, and skills named in its role come first, so leave a role some free places.
+- Complete third-party skills belong in `skill-library/<collection>/` (never loaded by the studio), with their licence and a topic in `categories.json`; then run `node scripts/skill-library.ts`.
 - New project adapter / AI provider: a module whose default export is a factory; list it in `plugins` in `~/.aicrew/config.json`.

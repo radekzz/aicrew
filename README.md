@@ -85,6 +85,7 @@ The studio never runs a login or handles your credentials. The dashboard shows a
 | [docs/installation.md](docs/installation.md) | requirements, install, distributed mode, configuration |
 | [docs/user-guide.md](docs/user-guide.md) | creating projects, phases, dashboard, controls, results |
 | [docs/security.md](docs/security.md) | sandboxing, credentials, prompt injection, paid-API protection |
+| [skill-library/README.md](skill-library/README.md) | all skills sorted by topic: the active ones and a library of third-party originals |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | common problems |
 | [docs/acceptance-report.md](docs/acceptance-report.md) | what was verified and how (scenarios A-I) |
 | [docs/performance.md](docs/performance.md) | measured resource usage |

@@ -9,7 +9,7 @@ responsibilities:
   - Parallelisation
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: [writing-plans, brainstorming]
+skills: [writing-plans]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

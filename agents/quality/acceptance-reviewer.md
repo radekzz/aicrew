@@ -7,7 +7,7 @@ responsibilities:
   - Verification against original requirements
 preferredProviders: [codex, claude-code]
 requiredCapabilities: []
-skills: [verification-before-completion, aaa-visual-quality-gate, asset-license-verification, test-evidence-review, gamedev-verification]
+skills: [verification-before-completion, aaa-visual-quality-gate, asset-license-verification]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

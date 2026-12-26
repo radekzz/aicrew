@@ -7,7 +7,7 @@ responsibilities:
   - Independent code review
 preferredProviders: [codex, claude-code]
 requiredCapabilities: []
-skills: [security, requesting-code-review, receiving-code-review]
+skills: [security]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results
