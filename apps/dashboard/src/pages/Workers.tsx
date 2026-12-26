@@ -21,7 +21,7 @@ export default function WorkersPage() {
   const projectName = new Map((overview?.projects ?? []).map((p) => [p.id, p.name]));
 
   return (
-    <div className="mx-auto max-w-[1600px] p-6">
+    <div className="mx-auto max-w-[1600px] p-4 sm:p-6">
       <PageHeader
         title="Workers"
         icon={<Server />}
@@ -61,7 +61,7 @@ function WorkerCard({ w, now, running, projectName }: { w: Worker; now: number; 
 
   return (
     <Card className={cn(w.status === "offline" && "opacity-75")}>
-      <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
+      <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1 border-b border-border px-4 py-3 sm:flex-nowrap">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <h3 className="truncate text-[15px] font-semibold">{w.name ?? w.id}</h3>
@@ -75,7 +75,7 @@ function WorkerCard({ w, now, running, projectName }: { w: Worker; now: number; 
             {w.version && <span>v{w.version}</span>}
           </div>
         </div>
-        <div className="text-right text-[11px]">
+        <div className="flex gap-1.5 text-[11px] sm:block sm:text-right">
           <div className="text-subtle">last heartbeat</div>
           <div className={cn("font-mono tabular-nums", stale ? "text-amber-300" : "text-[#c9d4e5]")}>{formatAgo(w.lastHeartbeat, now)}</div>
         </div>
@@ -99,7 +99,7 @@ function WorkerCard({ w, now, running, projectName }: { w: Worker; now: number; 
           {!r && <p className="text-[11px] text-subtle">No resource report yet - sent with the first heartbeat.</p>}
         </div>
         <div>
-          <div className="mb-1.5 flex items-center justify-between text-[11px]">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-[11px]">
             <span className="text-muted">Concurrency</span>
             <LimitEditor w={w} />
           </div>
@@ -130,7 +130,7 @@ function WorkerCard({ w, now, running, projectName }: { w: Worker; now: number; 
       <div className="border-t border-border px-4 py-3">
         <div className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted">Providers</div>
         {w.providers.length ? (
-          <div className="overflow-hidden rounded-md border border-border">
+          <div className="overflow-x-auto rounded-md border border-border">
             <table className="w-full text-[12px]">
               <thead className="bg-surface-2 text-[10px] uppercase tracking-wide text-subtle">
                 <tr>

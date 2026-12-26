@@ -41,14 +41,14 @@ export function ArtifactsTab({ data }: { data: ProjectBundle }) {
               <div className="space-y-2">
                 {previewCmd && (
                   <div className="flex items-center gap-2">
-                    <span className="w-24 text-muted">Command</span>
-                    <code className="rounded border border-border bg-[#0a101b] px-2 py-0.5 font-mono text-[11.5px]">{previewCmd}</code>
+                    <span className="w-20 shrink-0 text-muted sm:w-24">Command</span>
+                    <code className="min-w-0 break-all rounded border border-border bg-[#0a101b] px-2 py-0.5 font-mono text-[11.5px]">{previewCmd}</code>
                   </div>
                 )}
                 {previewUrl && (
                   <div className="flex items-center gap-2">
-                    <span className="w-24 text-muted">URL</span>
-                    <a href={previewUrl} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-1 font-mono text-[11.5px] text-sky-300 hover:underline">
+                    <span className="w-20 shrink-0 text-muted sm:w-24">URL</span>
+                    <a href={previewUrl} target="_blank" rel="noreferrer noopener" className="inline-flex min-w-0 items-center gap-1 break-all font-mono text-[11.5px] text-sky-300 hover:underline">
                       {previewUrl} <ExternalLink className="size-3" />
                     </a>
                   </div>
@@ -82,7 +82,7 @@ export function ArtifactsTab({ data }: { data: ProjectBundle }) {
         <CardHeader title="Artifacts" icon={<FileCode2 />} description="Reports, builds, logs and recordings" actions={<span className="font-mono text-[11px] text-subtle">{nonShots.length}</span>} />
         {nonShots.length ? (
           <div className="overflow-x-auto">
-            <table className="w-full text-[12.5px]">
+            <table className="stack-table w-full text-[12.5px]">
               <thead className="text-[10.5px] uppercase tracking-wide text-subtle">
                 <tr className="border-b border-border">
                   <th className="px-4 py-1.5 text-left font-medium">Name</th>
@@ -95,7 +95,7 @@ export function ArtifactsTab({ data }: { data: ProjectBundle }) {
               <tbody>
                 {nonShots.map((a) => (
                   <tr key={a.id} className="border-b border-border/60 last:border-0">
-                    <td className="px-4 py-2 font-medium">{a.name}</td>
+                    <td className="stack-main break-all px-4 py-2 font-medium">{a.name}</td>
                     <td className="px-2 py-2"><Chip>{a.kind}</Chip></td>
                     <td className="px-2 py-2 text-right font-mono text-[11px]">{formatBytes(a.sizeBytes)}</td>
                     <td className="px-2 py-2 text-[11.5px] text-muted">{formatAgo(a.createdAt, now)}</td>
@@ -133,7 +133,7 @@ function ReportCard({ projectId, status, available }: { projectId: string; statu
   return (
     <Card>
       <CardHeader title={status === "blocked" ? "Blocker report" : "Final report"} icon={<ScrollText />} description="Written by the studio at delivery, or when the project is blocked" />
-      <div className="p-5">
+      <div className="p-4 sm:p-5">
         {isLoading ? (
           <div className="space-y-2"><Skeleton className="h-5 w-1/3" /><Skeleton className="h-4" /><Skeleton className="h-4 w-4/5" /></div>
         ) : error ? (
@@ -160,8 +160,8 @@ function DocsBrowser({ data }: { data: ProjectBundle }) {
     <Card>
       <CardHeader title="Project memory" icon={<FolderTree />} description="Living documents the agents read and maintain: requirements, architecture, decisions, plans" actions={<span className="font-mono text-[11px] text-subtle">{docs.length} docs</span>} />
       {docs.length ? (
-        <div className="grid min-h-80 grid-cols-[260px_1fr]">
-          <nav aria-label="Memory documents" className="max-h-[560px] overflow-y-auto border-r border-border p-2">
+        <div className="grid min-h-80 grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)]">
+          <nav aria-label="Memory documents" className="max-h-48 overflow-y-auto border-b border-border p-2 md:max-h-[560px] md:border-b-0 md:border-r">
             {docs.map((d) => (
               <button
                 key={d.path}
@@ -175,9 +175,9 @@ function DocsBrowser({ data }: { data: ProjectBundle }) {
               </button>
             ))}
           </nav>
-          <div className="min-w-0 max-h-[560px] overflow-y-auto p-5">
+          <div className="min-w-0 p-4 md:max-h-[560px] md:overflow-y-auto md:p-5">
             {current && (
-              <div className="mb-3 flex items-center gap-2 text-[11px] text-subtle">
+              <div className="mb-3 flex flex-wrap items-center gap-x-2 text-[11px] text-subtle">
                 <span className="font-mono text-muted">{current}</span>
                 {(() => {
                   const d = docs.find((x) => x.path === current);

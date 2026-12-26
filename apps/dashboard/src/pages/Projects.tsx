@@ -42,7 +42,7 @@ export function ProjectsPage() {
   const nameById = new Map(ps.map((p) => [p.id, p.name]));
 
   return (
-    <div className="mx-auto max-w-[1600px] p-6">
+    <div className="mx-auto max-w-[1600px] p-4 sm:p-6">
       <PageHeader
         title="Projects"
         description="Every project the studio is building, with live phase, progress, quality gates and blockers."
@@ -76,7 +76,7 @@ export function ProjectsPage() {
 
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-[1fr_340px]">
         <div className="min-w-0">
-          <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <Segmented
               ariaLabel="Filter projects"
               value={filter}
@@ -141,7 +141,7 @@ function TaskCounts({ p }: { p: ProjectSummary }) {
   const running = (c.RUNNING ?? 0) + (c.QUEUED ?? 0);
   const total = Object.values(c).reduce((a, b) => a + b, 0);
   return (
-    <div className="grid grid-cols-4 gap-2 text-center">
+    <div className="grid grid-cols-2 gap-2 text-center min-[420px]:grid-cols-4">
       {[
         { label: "Work done", value: `${p.workDone}/${p.workTotal}`, cls: "text-emerald-300" },
         { label: "Running", value: running, cls: running ? "text-sky-300" : "" },
@@ -211,7 +211,7 @@ function ProjectCard({ p, now }: { p: ProjectSummary; now: number }) {
 function ProjectTable({ projects, now }: { projects: ProjectSummary[]; now: number }) {
   return (
     <Card className="overflow-x-auto">
-      <table className="w-full text-left text-[12.5px]">
+      <table className="w-full min-w-[860px] text-left text-[12.5px]">
         <thead className="border-b border-border text-[10.5px] uppercase tracking-wider text-subtle">
           <tr>
             <th className="px-3 py-2 font-medium">Project</th>

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Check } from "lucide-react";
 import { PHASES, type Phase, type ProjectStatus } from "@/lib/types";
 import { PHASE_LABEL } from "@/lib/status";
@@ -5,6 +6,11 @@ import { cn } from "@/lib/utils";
 
 /** REQUIREMENTS → … → DONE with the current phase highlighted in the project's status colour. */
 export function PhaseStepper({ phase, status }: { phase: Phase; status: ProjectStatus }) {
+  const ref = useRef<HTMLOListElement>(null);
+  // The strip scrolls on narrow screens; bring the current phase into view.
+  useEffect(() => {
+    ref.current?.querySelector('[aria-current="step"]')?.scrollIntoView({ inline: "center", block: "nearest" });
+  }, [phase]);
   const idx = PHASES.indexOf(phase);
   const done = status === "completed" || phase === "DONE";
   const currentCls =
@@ -16,7 +22,7 @@ export function PhaseStepper({ phase, status }: { phase: Phase; status: ProjectS
           ? "border-sky-400 bg-sky-500/15 text-sky-100"
           : "border-slate-500 bg-slate-500/15 text-slate-200";
   return (
-    <ol className="flex items-center gap-0 overflow-x-auto pb-1" aria-label="Workflow phases">
+    <ol ref={ref} className="flex items-center gap-0 overflow-x-auto pb-1" aria-label="Workflow phases">
       {PHASES.map((ph, i) => {
         const past = i < idx || done;
         const current = i === idx && !done;

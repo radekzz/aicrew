@@ -8,7 +8,7 @@ export function Select({ value, onValueChange, options, className, placeholder, 
       <S.Trigger
         aria-label={ariaLabel}
         className={cn(
-          "inline-flex h-8 min-w-28 items-center justify-between gap-2 rounded-md border border-border-strong bg-[#0a101b] px-2.5 text-[13px] text-foreground focus:outline-none focus:ring-2 focus:ring-sky-500/20 cursor-pointer",
+          "inline-flex h-8 pointer-coarse:h-9 min-w-28 items-center justify-between gap-2 rounded-md border border-border-strong bg-[#0a101b] px-2.5 text-[13px] text-foreground focus:outline-none focus:ring-2 focus:ring-sky-500/20 cursor-pointer",
           className,
         )}
       >
@@ -24,7 +24,7 @@ export function Select({ value, onValueChange, options, className, placeholder, 
               <S.Item
                 key={o.value}
                 value={o.value}
-                className="relative flex h-7 cursor-pointer select-none items-center rounded pl-7 pr-2 text-[13px] text-foreground outline-none data-[highlighted]:bg-surface-3"
+                className="relative flex h-7 pointer-coarse:h-10 cursor-pointer select-none items-center rounded pl-7 pr-2 text-[13px] text-foreground outline-none data-[highlighted]:bg-surface-3"
               >
                 <S.ItemIndicator className="absolute left-2">
                   <Check className="size-3.5 text-sky-400" />

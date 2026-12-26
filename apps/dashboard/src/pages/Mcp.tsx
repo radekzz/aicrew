@@ -188,7 +188,7 @@ function ServerCard({ m, onEdit }: { m: McpServer; onEdit: () => void }) {
   });
   return (
     <Card className={cn(m.enabled && "border-emerald-500/30")}>
-      <div className="flex items-start gap-3 p-4">
+      <div className="flex flex-wrap items-start gap-3 p-4 md:flex-nowrap">
         <div className={cn("mt-0.5 rounded-md p-1.5", m.enabled ? "bg-emerald-500/15 text-emerald-300" : "bg-surface-3 text-muted")}>{m.enabled ? <PlugZap className="size-4" /> : <Plug className="size-4" />}</div>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -212,7 +212,7 @@ function ServerCard({ m, onEdit }: { m: McpServer; onEdit: () => void }) {
             </div>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5 max-md:w-full max-md:justify-end">
           <Button size="sm" variant="outline" onClick={() => runTest.mutate()} disabled={runTest.isPending}>{runTest.isPending ? "Testing…" : "Test"}</Button>
           <Button size="icon-sm" variant="ghost" aria-label={`Edit ${m.name}`} onClick={onEdit}><Pencil className="size-3.5" /></Button>
           <Button size="icon-sm" variant="ghost" aria-label={`Remove ${m.name}`} onClick={() => confirm(`Remove MCP server ${m.name}?`) && del.mutate()}><Trash2 className="size-3.5" /></Button>
@@ -307,7 +307,7 @@ export default function McpPage() {
   const [editing, setEditing] = useState<McpServer | null | "new">(null);
   const [importing, setImporting] = useState(false);
   return (
-    <div className="mx-auto max-w-[1200px] space-y-4 p-6">
+    <div className="mx-auto max-w-[1200px] space-y-4 p-4 sm:p-6">
       <PageHeader
         title="MCP servers"
         icon={<PlugZap />}

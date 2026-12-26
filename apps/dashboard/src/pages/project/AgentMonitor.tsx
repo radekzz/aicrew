@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import { Bot, ExternalLink, Terminal } from "lucide-react";
 import type { Execution, ProjectBundle } from "@/lib/types";
@@ -19,10 +19,13 @@ export function AgentMonitor({ data, onOpenTask }: { data: ProjectBundle; onOpen
   const shown = execs.filter((e) => (filter === "running" ? e.status === "running" : filter === "failed" ? e.status === "failed" || e.status === "lost" : true));
   const selectedId = params.get("exec") ?? (execs.find((e) => e.status === "running") ?? execs[0])?.id ?? null;
   const selected = execs.find((e) => e.id === selectedId) ?? null;
+  const detailRef = useRef<HTMLDivElement>(null);
   const select = (id: string) => {
     const p = new URLSearchParams(params);
     p.set("exec", id);
     setParams(p, { replace: true });
+    // Stacked layout: the log is below the list, so take the user there.
+    if (!window.matchMedia("(min-width: 80rem)").matches) detailRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
   const attempts = selected ? execs.filter((e) => e.taskId === selected.taskId).sort((a, b) => a.attempt - b.attempt || a.startedAt - b.startedAt) : [];
   const dur = (e: Execution) => e.durationMs ?? (e.status === "running" ? now - e.startedAt : null);
@@ -44,7 +47,7 @@ export function AgentMonitor({ data, onOpenTask }: { data: ProjectBundle; onOpen
 
   return (
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(460px,1fr)_minmax(0,1.25fr)]">
-      <Card className="flex max-h-[calc(100vh-280px)] min-h-[420px] flex-col">
+      <Card className="flex max-h-[420px] xl:max-h-[calc(100vh-280px)] xl:min-h-[420px] flex-col">
         <CardHeader
           title="Executions"
           icon={<Bot />}
@@ -62,7 +65,7 @@ export function AgentMonitor({ data, onOpenTask }: { data: ProjectBundle; onOpen
           }
         />
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <table className="w-full text-[12px]">
+          <table className="stack-table w-full text-[12px]">
             <thead className="sticky top-0 z-10 bg-surface text-[10.5px] uppercase tracking-wide text-subtle">
               <tr className="border-b border-border">
                 <th className="px-3 py-1.5 text-left font-medium">Role / task</th>
@@ -85,7 +88,7 @@ export function AgentMonitor({ data, onOpenTask }: { data: ProjectBundle; onOpen
                     aria-selected={active}
                     className={cn("cursor-pointer border-b border-border/60 align-top hover:bg-surface-2/60", active && "bg-sky-500/8 shadow-[inset_2px_0_0_0_#38bdf8]")}
                   >
-                    <td className="max-w-56 px-3 py-1.5">
+                    <td className="stack-main max-w-56 px-3 py-1.5">
                       <div className="truncate font-medium">{e.role ?? e.taskType}</div>
                       <div className="truncate font-mono text-[10.5px] text-subtle">{t?.key ?? e.taskId} · #{e.attempt}</div>
                     </td>
@@ -105,14 +108,14 @@ export function AgentMonitor({ data, onOpenTask }: { data: ProjectBundle; onOpen
         </div>
       </Card>
 
-      <div className="flex min-w-0 flex-col gap-4">
+      <div ref={detailRef} className="flex min-w-0 scroll-mt-4 flex-col gap-4">
         {selected ? (
           <>
             <Card className="flex h-[480px] flex-col">
               <CardHeader
                 icon={<Terminal />}
                 title={
-                  <span className="flex items-center gap-2">
+                  <span className="flex min-w-0 flex-wrap items-center gap-2">
                     {taskById.get(selected.taskId)?.title ?? selected.taskType}
                     <StatusBadge status={selected.status} />
                   </span>
@@ -161,7 +164,7 @@ export function AgentMonitor({ data, onOpenTask }: { data: ProjectBundle; onOpen
               <ol className="divide-y divide-border/60">
                 {attempts.map((e) => (
                   <li key={e.id}>
-                    <button type="button" onClick={() => select(e.id)} className={cn("flex w-full items-center gap-3 px-4 py-2 text-left hover:bg-surface-2/60 cursor-pointer", e.id === selected.id && "bg-sky-500/8")}>
+                    <button type="button" onClick={() => select(e.id)} className={cn("flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-left hover:bg-surface-2/60 cursor-pointer", e.id === selected.id && "bg-sky-500/8")}>
                       <span className="w-14 font-mono text-[11px] text-muted">#{e.attempt}</span>
                       <StatusBadge status={e.status} />
                       <Chip>{e.provider ?? "system"}</Chip>

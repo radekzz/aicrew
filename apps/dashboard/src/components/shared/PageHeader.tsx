@@ -10,7 +10,7 @@ export function PageHeader({ title, description, actions, icon }: { title: React
         </h1>
         {description && <p className="mt-1 max-w-3xl text-[13px] text-muted">{description}</p>}
       </div>
-      {actions && <div className="flex items-center gap-2">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }

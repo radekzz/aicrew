@@ -62,7 +62,7 @@ function EventLog({ data, onOpenTask }: { data: ProjectBundle; onOpenTask: (id: 
         actions={<span className="font-mono text-[11px] text-subtle">{shown.length} / {events?.length ?? 0}</span>}
       >
         <div className="mt-2 flex flex-wrap items-center gap-2">
-          <div className="relative w-64">
+          <div className="relative w-full sm:w-64">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle" />
             <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search messages…" aria-label="Search events" className="h-7 pl-8 text-xs" />
           </div>
@@ -87,8 +87,8 @@ function EventLog({ data, onOpenTask }: { data: ProjectBundle; onOpenTask: (id: 
       ) : error ? (
         <ErrorState error={error} onRetry={() => void refetch()} />
       ) : shown.length ? (
-        <div className="max-h-[calc(100vh-340px)] overflow-y-auto">
-          <table className="w-full text-[12.5px]">
+        <div className="max-h-[max(20rem,calc(100dvh-340px))] overflow-y-auto">
+          <table className="stack-table w-full text-[12.5px]">
             <tbody>
               {shown.map((e) => {
                 const t = e.taskId ? taskById.get(e.taskId) : undefined;
@@ -97,7 +97,7 @@ function EventLog({ data, onOpenTask }: { data: ProjectBundle; onOpenTask: (id: 
                     <td className="w-40 whitespace-nowrap px-4 py-1.5 font-mono text-[11px] text-subtle">{formatDateTime(e.ts)}</td>
                     <td className="w-20 px-2 py-1.5"><Badge tone={toneOf(e.level)}>{e.level}</Badge></td>
                     <td className="w-44 px-2 py-1.5 font-mono text-[11px] text-muted">{e.type}</td>
-                    <td className="px-2 py-1.5 text-[#cdd6e4]">
+                    <td className="stack-main break-words px-2 py-1.5 text-[#cdd6e4]">
                       {e.message}
                       {e.data && Object.keys(e.data).length > 0 && (
                         <details className="mt-0.5">
@@ -133,7 +133,7 @@ function AuditLog({ projectId }: { projectId: string }) {
   return (
     <Card>
       <CardHeader title="Audit log" icon={<ShieldAlert />} description="Every command executed on workers and every user action, with secrets redacted" actions={<span className="font-mono text-[11px] text-subtle">{shown.length}</span>}>
-        <div className="relative mt-2 w-64">
+        <div className="relative mt-2 w-full sm:w-64">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle" />
           <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search audit…" aria-label="Search audit log" className="h-7 pl-8 text-xs" />
         </div>
@@ -143,8 +143,8 @@ function AuditLog({ projectId }: { projectId: string }) {
       ) : error ? (
         <ErrorState error={error} onRetry={() => void refetch()} />
       ) : shown.length ? (
-        <div className="max-h-[calc(100vh-340px)] overflow-auto">
-          <table className="w-full text-[12px]">
+        <div className="max-h-[max(20rem,calc(100dvh-340px))] overflow-auto">
+          <table className="stack-table w-full text-[12px]">
             <thead className="sticky top-0 bg-surface text-[10.5px] uppercase tracking-wide text-subtle">
               <tr className="border-b border-border">
                 <th className="px-4 py-1.5 text-left font-medium">Time</th>
@@ -161,7 +161,7 @@ function AuditLog({ projectId }: { projectId: string }) {
                   <td className="whitespace-nowrap px-4 py-1.5 font-mono text-[11px] text-subtle">{formatDateTime(a.ts)}</td>
                   <td className="px-2 py-1.5">{a.actor}</td>
                   <td className="px-2 py-1.5 font-mono text-[11px]">{a.action}</td>
-                  <td className="max-w-xl px-2 py-1.5 font-mono text-[11px] text-muted"><span className="line-clamp-3 break-all">{a.detail}</span></td>
+                  <td className="stack-main max-w-xl px-2 py-1.5 font-mono text-[11px] text-muted"><span className="line-clamp-3 break-all">{a.detail}</span></td>
                   <td className="px-2 py-1.5 font-mono text-[11px] text-muted">{a.worker_id ?? "–"}</td>
                   <td className="px-4 py-1.5 text-[11px]">{a.outcome ?? "–"}</td>
                 </tr>

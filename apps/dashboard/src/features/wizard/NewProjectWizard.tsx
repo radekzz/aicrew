@@ -164,12 +164,12 @@ export default function NewProjectWizard({ open, onOpenChange }: { open: boolean
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         wide
-        className="h-[min(780px,92vh)]"
+        className="h-[min(780px,92dvh)] max-h-[92dvh]"
         title="New project"
         description="Only a name and a plain-language assignment are required - everything else is optional and can be changed later."
         footer={
           <>
-            <div className="mr-auto flex items-center gap-2 text-xs text-muted">
+            <div className="mr-auto flex items-center gap-2 text-xs text-muted max-sm:w-full max-sm:pb-1">
               <Switch id="autostart" checked={s.autoStart} onCheckedChange={(v) => set("autoStart", v)} />
               <label htmlFor="autostart" className="cursor-pointer">Start immediately</label>
             </div>
@@ -190,9 +190,9 @@ export default function NewProjectWizard({ open, onOpenChange }: { open: boolean
           </>
         }
       >
-        <div className="flex gap-6">
-          <nav aria-label="Wizard steps" className="w-40 shrink-0">
-            <ol className="space-y-1">
+        <div className="flex flex-col gap-4 sm:flex-row sm:gap-6">
+          <nav aria-label="Wizard steps" className="shrink-0 sm:w-40">
+            <ol className="flex justify-between gap-1 sm:block sm:space-y-1">
               {STEPS.map((st, i) => (
                 <li key={st.id}>
                   <button
@@ -200,19 +200,19 @@ export default function NewProjectWizard({ open, onOpenChange }: { open: boolean
                     onClick={() => (i === 0 || valid ? setStep(i) : setTouched(true))}
                     aria-current={i === step ? "step" : undefined}
                     className={cn(
-                      "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors cursor-pointer",
+                      "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[13px] transition-colors cursor-pointer pointer-coarse:min-h-10",
                       i === step ? "bg-sky-500/10 text-sky-200" : "text-muted hover:bg-surface-2 hover:text-foreground",
                     )}
                   >
                     <span
                       className={cn(
-                        "flex size-5 items-center justify-center rounded-full border text-[10px] font-semibold",
+                        "flex size-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-semibold",
                         i < step ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300" : i === step ? "border-sky-400 text-sky-300" : "border-border-strong",
                       )}
                     >
                       {i < step ? <Check className="size-3" /> : i + 1}
                     </span>
-                    {st.label}
+                    <span className={i === step ? undefined : "max-sm:sr-only"}>{st.label}</span>
                   </button>
                 </li>
               ))}
@@ -338,7 +338,7 @@ function SourcesStep({ s, set }: { s: State; set: Setter }) {
     <div className="space-y-5">
       <div>
         <Label>Codebase</Label>
-        <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Codebase source">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Codebase source">
           {modes.map((m) => (
             <button
               key={m.id}
@@ -509,7 +509,7 @@ function ExecutionStep({ s, set, setS }: { s: State; set: Setter; setS: (fn: (p:
           <h4 className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted">
             <Rocket className="size-3.5" /> Workflow profile
           </h4>
-          <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Workflow profile">
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Workflow profile">
             {workflows.data.map((w) => (
               <button
                 key={w.id}
@@ -533,7 +533,7 @@ function ExecutionStep({ s, set, setS }: { s: State; set: Setter; setS: (fn: (p:
         <h4 className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted">
           <ShieldCheck className="size-3.5" /> Autonomy budgets
         </h4>
-        <div className="grid grid-cols-3 gap-3">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           <NumberField id="a1" label="Attempts per task" value={a.maxTaskAttempts} min={1} max={10} onChange={(n) => setA("maxTaskAttempts", n)} />
           <NumberField id="a2" label="Review cycles" value={a.maxReviewCycles} min={1} max={10} onChange={(n) => setA("maxReviewCycles", n)} />
           <NumberField id="a3" label="Quality cycles" value={a.maxQualityCycles} min={1} max={20} onChange={(n) => setA("maxQualityCycles", n)} />
@@ -541,7 +541,7 @@ function ExecutionStep({ s, set, setS }: { s: State; set: Setter; setS: (fn: (p:
           <NumberField id="a5" label="Agent timeout (min)" value={a.agentTimeoutMinutes} min={1} max={240} onChange={(n) => setA("agentTimeoutMinutes", n)} />
           <NumberField id="a6" label="Parallel tasks" value={s.maxParallelTasks} min={1} max={16} onChange={(n) => set("maxParallelTasks", n)} hint="Resource limit for this project." />
         </div>
-        <div className="mt-3 grid grid-cols-2 gap-3">
+        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label className="flex items-center justify-between gap-3 rounded-md border border-border-strong px-3 py-2">
             <span>
               <span className="block text-[13px]">Network access for agents</span>
@@ -556,7 +556,7 @@ function ExecutionStep({ s, set, setS }: { s: State; set: Setter; setS: (fn: (p:
             </span>
             <Switch checked={a.allowInstallScripts} onCheckedChange={(v) => setA("allowInstallScripts", v)} ariaLabel="Allow install scripts" />
           </label>
-          <label className="col-span-2 flex items-center justify-between gap-3 rounded-md border border-border-strong px-3 py-2">
+          <label className="sm:col-span-2 flex items-center justify-between gap-3 rounded-md border border-border-strong px-3 py-2">
             <span>
               <span className="block text-[13px]">Approve delivery before main changes</span>
               <span className="block text-[11px] text-muted">The finished work stays on studio/integration until you click Approve delivery. Studio commits on studio/* branches are always allowed.</span>
@@ -578,7 +578,7 @@ function ExecutionStep({ s, set, setS }: { s: State; set: Setter; setS: (fn: (p:
 
       <section>
         <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted">Custom commands (optional)</h4>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {(["install", "build", "test", "lint", "preview"] as const).map((k) => (
             <Field key={k} label={k} htmlFor={`cmd-${k}`}>
               <Input
@@ -619,7 +619,7 @@ function ReviewStep({ s }: { s: State }) {
     <div>
       <dl className="divide-y divide-border rounded-md border border-border">
         {rows.map(([k, v]) => (
-          <div key={k} className="grid grid-cols-[160px_1fr] gap-3 px-3 py-2">
+          <div key={k} className="grid grid-cols-[104px_minmax(0,1fr)] gap-3 break-words px-3 py-2 sm:grid-cols-[160px_minmax(0,1fr)]">
             <dt className="text-xs text-muted">{k}</dt>
             <dd className="text-[13px]">{v}</dd>
           </div>

@@ -37,7 +37,7 @@ export function ProviderOrderEditor({ order, disabled, onChange }: { order: stri
               <ArrowDown />
             </Button>
             <div className="flex items-center gap-1.5 pl-1">
-              <span className="w-12 text-right text-[11px] text-muted">{off ? "disabled" : "enabled"}</span>
+              <span className="w-12 text-right text-[11px] text-muted max-sm:hidden">{off ? "disabled" : "enabled"}</span>
               <Switch
                 ariaLabel={`Enable ${p}`}
                 checked={!off}

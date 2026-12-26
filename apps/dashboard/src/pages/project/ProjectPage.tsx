@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { Activity, Bot, ChevronRight, FileBox, FolderGit2, History, KanbanSquare, ShieldCheck, SearchX } from "lucide-react";
 import { useProject } from "@/lib/queries";
@@ -48,6 +48,12 @@ export default function ProjectPage() {
     [params, setParams],
   );
 
+  // On narrow screens the tab strip scrolls; keep the active tab visible.
+  const tabsRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    tabsRef.current?.querySelector('[data-state="active"]')?.scrollIntoView({ inline: "center", block: "nearest" });
+  }, [tab, isLoading]);
+
   if (isLoading) return <PageSkeleton />;
   if (error instanceof ApiError && error.status === 404)
     return (
@@ -69,21 +75,21 @@ export default function ProjectPage() {
 
   return (
     <div className="flex min-h-full flex-col">
-      <div className="border-b border-border bg-[#080d17]/60 px-6 pt-4">
+      <div className="border-b border-border bg-[#080d17]/60 px-4 pt-4 sm:px-6">
         <div className="mb-1 flex items-center gap-1 text-[11px] text-subtle">
           <Link to="/" className="hover:text-foreground">Projects</Link>
           <ChevronRight className="size-3" />
           <span className="text-muted">{p.slug}</span>
         </div>
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 basis-full lg:basis-0">
             <div className="flex items-center gap-2.5">
               <h1 className="truncate text-xl font-semibold tracking-tight">{p.name}</h1>
               <StatusBadge status={p.status} />
             </div>
-            <p className="mt-1 line-clamp-1 max-w-3xl text-[13px] text-muted" title={p.assignment}>{p.description || p.assignment}</p>
+            <p className="mt-1 line-clamp-2 max-w-3xl sm:line-clamp-1 text-[13px] text-muted" title={p.assignment}>{p.description || p.assignment}</p>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-subtle">
-              <span className="flex items-center gap-1"><FolderGit2 className="size-3" />{p.repoOrigin === "new" ? (p.sourcePath ?? "new repository") : p.repoOrigin === "cloned" ? p.repositoryUrl : p.sourcePath}</span>
+              <span className="flex min-w-0 items-center gap-1 break-all"><FolderGit2 className="size-3 shrink-0" />{p.repoOrigin === "new" ? (p.sourcePath ?? "new repository") : p.repoOrigin === "cloned" ? p.repositoryUrl : p.sourcePath}</span>
               {p.adapter && <span>adapter <span className="font-mono text-muted">{p.adapter}</span></span>}
               {p.homeWorkerId && <span>home worker <span className="font-mono text-muted">{p.homeWorkerId}</span></span>}
               <span>updated {formatAgo(p.updatedAt, now)}</span>
@@ -99,7 +105,7 @@ export default function ProjectPage() {
           <PhaseStepper phase={p.phase} status={p.status} />
         </div>
         <Tabs value={activeTab} onValueChange={(v) => navigate(`/projects/${id}/${v}${selectedTask ? `?task=${selectedTask}` : ""}`)}>
-          <TabsList className="mt-2 -mb-px">
+          <TabsList ref={tabsRef} className="mt-2 -mb-px max-sm:-mx-4 max-sm:px-2">
             {TABS.map((t) => (
               <TabsTrigger key={t.id} value={t.id}>
                 <t.icon /> {t.label}
@@ -114,20 +120,20 @@ export default function ProjectPage() {
       </div>
 
       {p.blocker && (
-        <div className="mx-6 mt-4 rounded-md border border-red-500/30 bg-red-500/8 px-4 py-2.5 text-[13px] text-red-200" role="alert">
+        <div className="mx-4 mt-4 sm:mx-6 rounded-md border border-red-500/30 bg-red-500/8 px-4 py-2.5 text-[13px] text-red-200" role="alert">
           <span className="font-semibold text-red-300">Blocked: </span>
           {p.blocker}
         </div>
       )}
 
       {p.phase === "DELIVERY" && Boolean(p.counters?.awaitingDeliveryApproval) && !p.counters?.deliveryApprovedAt && (
-        <div className="mx-6 mt-4 rounded-md border border-emerald-500/30 bg-emerald-500/8 px-4 py-2.5 text-[13px] text-emerald-100" role="status">
+        <div className="mx-4 mt-4 sm:mx-6 rounded-md border border-emerald-500/30 bg-emerald-500/8 px-4 py-2.5 text-[13px] text-emerald-100" role="status">
           <span className="font-semibold text-emerald-300">Awaiting delivery approval: </span>
           the work is finished on <span className="font-mono">studio/integration</span>; the main branch stays unchanged until you click <strong>Approve delivery</strong>.
         </div>
       )}
 
-      <div className="flex-1 p-6 pt-4">
+      <div className="flex-1 p-4 sm:px-6 sm:pb-6">
         <Tabs value={activeTab}>
           <TabsContent value="mission"><MissionControl data={data} onOpenTask={openTask} selectedTask={selectedTask} /></TabsContent>
           <TabsContent value="agents"><AgentMonitor data={data} onOpenTask={openTask} /></TabsContent>

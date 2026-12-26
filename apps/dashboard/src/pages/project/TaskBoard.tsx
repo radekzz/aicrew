@@ -60,7 +60,7 @@ export function TaskBoard({ data, onOpenTask, selectedTask }: { data: ProjectBun
             { value: "graph", label: <><Network /> Dependency graph</> },
           ]}
         />
-        <div className="relative w-64">
+        <div className="relative w-full sm:w-64">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle" />
           <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter tasks…" aria-label="Filter tasks" className="pl-8" />
         </div>
@@ -69,7 +69,7 @@ export function TaskBoard({ data, onOpenTask, selectedTask }: { data: ProjectBun
             <Switch checked={hideEmpty} onCheckedChange={setHideEmpty} ariaLabel="Hide empty columns" /> Hide empty columns
           </label>
         )}
-        <label className="ml-auto flex items-center gap-2 text-xs text-muted">
+        <label className="flex items-center gap-2 text-xs sm:ml-auto text-muted">
           <Switch checked={interventions} onCheckedChange={setInterventions} ariaLabel="Show manual interventions" />
           Manual intervention
         </label>
@@ -77,14 +77,14 @@ export function TaskBoard({ data, onOpenTask, selectedTask }: { data: ProjectBun
 
       {view === "graph" ? (
         <Card className="grid-bg overflow-hidden">
-          <WorkflowGraph tasks={tasks} executions={data.executions} selectedId={selectedTask} onSelect={onOpenTask} height="calc(100vh - 320px)" />
+          <WorkflowGraph tasks={tasks} executions={data.executions} selectedId={selectedTask} onSelect={onOpenTask} height="max(320px, calc(100dvh - 320px))" />
         </Card>
       ) : (
-        <div className="flex gap-3 overflow-x-auto pb-3">
+        <div className="flex gap-3 overflow-x-auto pb-3 max-sm:snap-x">
           {columns.map((c) => {
             const tone = toneOf(c.status);
             return (
-              <section key={c.status} aria-label={statusLabel(c.status)} className="flex max-h-[calc(100vh-300px)] w-60 shrink-0 flex-col rounded-lg border border-border bg-surface/60">
+              <section key={c.status} aria-label={statusLabel(c.status)} className="flex max-h-[max(20rem,calc(100dvh-300px))] w-[min(17rem,78vw)] shrink-0 snap-start sm:w-60 flex-col rounded-lg border border-border bg-surface/60">
                 <header className="flex items-center gap-2 border-b border-border px-3 py-2">
                   <span className={cn("size-2 rounded-full", TONE_CLASSES[tone].dot)} />
                   <span className="text-[11px] font-semibold uppercase tracking-wider text-[#c9d4e5]">{c.label ?? statusLabel(c.status)}</span>

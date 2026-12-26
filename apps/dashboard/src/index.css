@@ -46,6 +46,10 @@
   #root {
     height: 100%;
   }
+  /* Follows the mobile browser bars as they show and hide. */
+  #root {
+    height: 100dvh;
+  }
   body {
     background: var(--color-background);
     color: var(--color-foreground);
@@ -144,3 +148,18 @@
 /* xterm container */
 .xterm-host .xterm { padding: 8px 10px; height: 100%; }
 .xterm-host .xterm-viewport { background-color: transparent !important; }
+
+/* Phones: tables marked .stack-table show each row as a small card, .stack-main first and full width. */
+@media (width < 40rem) {
+  .stack-table, .stack-table > tbody { display: block; }
+  .stack-table > thead { display: none; }
+  .stack-table > tbody > tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 10px 16px; }
+  .stack-table > tbody > tr > td { display: block; width: auto; min-width: 0; max-width: 100%; padding: 0; text-align: left; }
+  .stack-table > tbody > tr > td.stack-main { flex-basis: 100%; order: -1; }
+  .stack-table > tbody > tr > td:empty { display: none; }
+}
+
+/* iOS zooms the page into fields with text under 16px. */
+@media (pointer: coarse) {
+  input, textarea { font-size: 16px !important; }
+}

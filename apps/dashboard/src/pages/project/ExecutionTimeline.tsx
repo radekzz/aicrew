@@ -29,7 +29,7 @@ export function ExecutionTimeline({ executions, tasks, now, onOpenTask }: { exec
   const pos = (t: number) => ((t - start) / span) * 100;
 
   return (
-    <div className="min-w-0">
+    <div className="min-w-[640px] sm:min-w-0">
       <div className="relative ml-32 h-5 border-b border-border text-[10px] text-subtle">
         {Array.from({ length: ticks + 1 }, (_, i) => (
           <span key={i} className="absolute -translate-x-1/2 font-mono tabular-nums" style={{ left: `${(i / ticks) * 100}%` }}>

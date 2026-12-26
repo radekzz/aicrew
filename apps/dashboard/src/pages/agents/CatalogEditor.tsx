@@ -105,7 +105,7 @@ export function RoleEditor({ mode, onClose }: { mode: RoleEditMode; onClose: () 
           </>
         }
       >
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Id" htmlFor="role-id" hint={creating ? (idOk || !id ? "lower-case letters, digits and dashes" : <span className="text-red-300">use lower-case letters, digits and dashes</span>) : "the id cannot change"}>
             <Input id="role-id" value={id} onChange={(e) => setId(e.target.value)} disabled={!creating} className="font-mono" />
           </Field>
@@ -199,7 +199,7 @@ export function SkillEditor({ mode, onClose }: { mode: SkillEditMode; onClose: (
           </>
         }
       >
-        <div className="grid grid-cols-[1fr_120px] gap-3">
+        <div className="grid grid-cols-[1fr_88px] gap-3 sm:grid-cols-[1fr_120px]">
           <Field label="Name (id)" htmlFor="skill-id" hint={creating ? "lower-case letters, digits and dashes" : "the name cannot change"}>
             <Input id="skill-id" value={id} onChange={(e) => setId(e.target.value)} disabled={!creating} className="font-mono" />
           </Field>

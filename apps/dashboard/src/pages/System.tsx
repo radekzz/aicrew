@@ -112,7 +112,7 @@ export default function SystemPage() {
   const finished = (ex?.succeeded ?? 0) + (ex?.failed ?? 0) + (ex?.lost ?? 0);
 
   return (
-    <div className="mx-auto max-w-[1600px] space-y-4 p-6">
+    <div className="mx-auto max-w-[1600px] space-y-4 p-4 sm:p-6">
       <PageHeader title="System" icon={<Activity />} description="Control-plane health and studio-wide execution metrics. The control plane never runs inference, builds or tests - workers do." />
 
       <StudioSettingsCard />

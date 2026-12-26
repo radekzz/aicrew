@@ -116,7 +116,7 @@ export function AddInputDialog({ projectId, projectStatus, onClose }: { projectI
             </FieldHint>
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button variant="secondary" size="sm" onClick={() => fileRef.current?.click()} disabled={reading}>
                 {reading ? <Loader2 className="animate-spin" /> : <Paperclip />} Attach text files
               </Button>

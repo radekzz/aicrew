@@ -22,7 +22,7 @@ export default function AgentsPage() {
   const lessons = useLessons();
   const proposed = (lessons.data ?? []).filter((l) => l.status === "proposed").length;
   return (
-    <div className="mx-auto max-w-[1600px] p-6">
+    <div className="mx-auto max-w-[1600px] p-4 sm:p-6">
       <PageHeader title="Agents & skills" icon={<Bot />} description="Built-in roles (agents/*.md) and skills (skills/*/SKILL.md) plus your own: create, customize, duplicate or reset them here. Your changes are stored in the studio home, never in the repository." />
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="mb-4 border-b border-border">
@@ -119,7 +119,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 
 function SearchBox({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder: string }) {
   return (
-    <div className="relative mb-4 w-80">
+    <div className="relative mb-4 min-w-0 flex-1 sm:w-80 sm:flex-none">
       <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-subtle" />
       <Input value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} aria-label={placeholder} className="pl-8" />
     </div>
@@ -146,8 +146,8 @@ function Skills() {
           <div className="divide-y divide-border/70">
             {list.map((s) => (
               <div key={s.name}>
-                <button type="button" onClick={() => setOpen(open === s.name ? null : s.name)} aria-expanded={open === s.name} className="flex w-full items-start gap-4 px-4 py-3 text-left hover:bg-surface-2/40 cursor-pointer">
-                  <div className="w-56 shrink-0">
+                <button type="button" onClick={() => setOpen(open === s.name ? null : s.name)} aria-expanded={open === s.name} className="flex w-full flex-col items-start gap-2 px-4 py-3 text-left md:flex-row md:gap-4 hover:bg-surface-2/40 cursor-pointer">
+                  <div className="w-full shrink-0 md:w-56">
                     <div className="flex items-center gap-1.5 font-mono text-[12.5px] font-medium">{s.name} <SourceBadge source={s.source} /></div>
                     <div className="text-[10.5px] text-subtle">v{s.version} · {s.hash.slice(0, 8)}</div>
                   </div>
@@ -158,7 +158,7 @@ function Skills() {
                       {s.triggers.length > 14 && <span className="text-[10.5px] text-subtle">+{s.triggers.length - 14}</span>}
                     </div>
                   </div>
-                  <div className="w-48 shrink-0 text-right text-[11px] text-muted">
+                  <div className="shrink-0 text-[11px] md:w-48 md:text-right text-muted">
                     {s.adapters.length > 0 && <div>adapters: {s.adapters.join(", ")}</div>}
                     {s.roles.length > 0 ? <div>roles: {s.roles.join(", ")}</div> : <div className="text-subtle">all roles</div>}
                     {s.files.length > 0 && <div>{s.files.length} bundled file(s)</div>}
@@ -219,9 +219,9 @@ function Lessons() {
         ) : list.length ? (
           <ul className="divide-y divide-border/70">
             {list.map((l) => (
-              <li key={l.id} className="flex items-start gap-4 px-4 py-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-[11px]">
+              <li key={l.id} className="flex flex-wrap items-start gap-x-4 gap-y-2 px-4 py-3 sm:flex-nowrap">
+                <div className="min-w-0 flex-1 basis-60">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
                     <Chip>{l.category}</Chip>
                     <StatusBadge status={l.status} />
                     <span className="text-subtle">{formatAgo(l.createdAt, now)}</span>

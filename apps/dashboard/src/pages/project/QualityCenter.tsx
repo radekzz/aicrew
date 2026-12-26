@@ -57,7 +57,7 @@ export function QualityCenter({ data, onOpenTask }: { data: ProjectBundle; onOpe
         <CardHeader title="Acceptance criteria" icon={<ClipboardCheck />} description="Mandatory criteria must be verified with evidence before delivery; unverified ones are highlighted." />
         {criteria.length ? (
           <div className="overflow-x-auto">
-            <table className="w-full text-[12.5px]">
+            <table className="stack-table w-full text-[12.5px]">
               <thead className="text-[10.5px] uppercase tracking-wide text-subtle">
                 <tr className="border-b border-border">
                   <th className="px-4 py-1.5 text-left font-medium">ID</th>
@@ -74,7 +74,7 @@ export function QualityCenter({ data, onOpenTask }: { data: ProjectBundle; onOpe
                       {c.id}
                       {c.mandatory && <div className="text-[9.5px] uppercase tracking-wide text-amber-300/80">mandatory</div>}
                     </td>
-                    <td className="max-w-md px-2 py-2">
+                    <td className="stack-main max-w-md px-2 py-2">
                       {c.text}
                       {c.requirementIds.length > 0 && <div className="mt-0.5 font-mono text-[10.5px] text-subtle">{c.requirementIds.join(", ")}</div>}
                     </td>
@@ -142,18 +142,18 @@ function GateLine({ gate: g }: { gate: GateRow }) {
         disabled={!hasMore}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className={cn("flex w-full items-center gap-3 px-4 py-2 text-left", hasMore && "hover:bg-surface-2/50 cursor-pointer")}
+        className={cn("flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-left lg:flex-nowrap", hasMore && "hover:bg-surface-2/50 cursor-pointer")}
       >
         {hasMore ? open ? <ChevronDown className="size-3.5 text-muted" /> : <ChevronRight className="size-3.5 text-muted" /> : <span className="w-3.5" />}
-        <span className="w-36 shrink-0 text-[12.5px] font-medium capitalize">{gateLabel(g.gate)}</span>
+        <span className="flex-1 text-[12.5px] lg:w-36 lg:flex-none font-medium capitalize">{gateLabel(g.gate)}</span>
         <StatusBadge status={g.status} className="w-28 justify-center" />
-        <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{g.summary}</span>
-        <span className="shrink-0 font-mono text-[10.5px] text-subtle">cycle {g.cycle} · {formatDuration(g.durationMs ?? null)} · {formatDateTime(g.createdAt)}</span>
+        <span className="min-w-0 text-[12px] text-muted max-lg:order-1 max-lg:line-clamp-2 max-lg:basis-full lg:flex-1 lg:truncate">{g.summary}</span>
+        <span className="font-mono text-[10.5px] text-subtle max-lg:order-2 lg:shrink-0">cycle {g.cycle} · {formatDuration(g.durationMs ?? null)} · {formatDateTime(g.createdAt)}</span>
       </button>
       {open && (
-        <div className="space-y-2 px-11 pb-3">
+        <div className="space-y-2 px-4 pb-3 sm:px-11">
           {g.command && (
-            <div className="font-mono text-[11px] text-muted">
+            <div className="break-all font-mono text-[11px] text-muted">
               <span className="text-subtle">$ </span>
               {g.command}
             </div>
@@ -237,7 +237,7 @@ function FindingsTable({ findings, tasks, onOpenTask }: { findings: Finding[]; t
       />
       {shown.length ? (
         <div className="overflow-x-auto">
-          <table className="w-full text-[12.5px]">
+          <table className="stack-table w-full text-[12.5px]">
             <thead className="text-[10.5px] uppercase tracking-wide text-subtle">
               <tr className="border-b border-border">
                 <th className="px-4 py-1.5 text-left font-medium">Severity</th>
@@ -256,11 +256,11 @@ function FindingsTable({ findings, tasks, onOpenTask }: { findings: Finding[]; t
                       <Badge tone={toneOf(f.severity)} className="capitalize">{f.severity}</Badge>
                       {f.blocking && <div className="mt-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-red-300">blocking</div>}
                     </td>
-                    <td className="max-w-md px-2 py-2">
+                    <td className="stack-main max-w-md px-2 py-2">
                       <div className="font-medium">{f.title}</div>
                       <div className="line-clamp-1 text-[11.5px] text-muted">{f.description}</div>
                     </td>
-                    <td className="px-2 py-2 font-mono text-[11px] text-muted">{f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "–"}</td>
+                    <td className="px-2 py-2 font-mono max-sm:break-all text-[11px] text-muted">{f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "–"}</td>
                     <td className="px-2 py-2 text-[11.5px]">{f.source}</td>
                     <td className="px-2 py-2"><StatusBadge status={f.status} /></td>
                     <td className="px-4 py-2">
@@ -276,7 +276,7 @@ function FindingsTable({ findings, tasks, onOpenTask }: { findings: Finding[]; t
                   {expanded === f.id && (
                     <tr className="border-b border-border/60 bg-surface-2/30">
                       <td />
-                      <td colSpan={5} className="space-y-2 px-2 py-3 text-[12px]">
+                      <td colSpan={5} className="stack-main space-y-2 px-2 py-3 text-[12px]">
                         <p className="whitespace-pre-wrap text-[#cdd6e4]">{f.description}</p>
                         {f.evidence && (
                           <div>

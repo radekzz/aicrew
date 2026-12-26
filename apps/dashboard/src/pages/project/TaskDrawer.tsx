@@ -129,7 +129,7 @@ export function TaskDrawer({ data, taskId, onClose }: { data: ProjectBundle; tas
             <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-[#cdd6e4]">{task.description || <span className="text-subtle">No description.</span>}</p>
           </Section>
           <Section title="Facts">
-            <dl className="grid grid-cols-2 gap-x-6 gap-y-1.5 text-[12px]">
+            <dl className="grid grid-cols-1 gap-x-6 sm:grid-cols-2 gap-y-1.5 text-[12px]">
               {(
                 [
                   ["Attempts", `${task.attempts} / ${task.maxAttempts}`],
@@ -194,7 +194,7 @@ export function TaskDrawer({ data, taskId, onClose }: { data: ProjectBundle; tas
           </Section>
           <Section title={`Executions (${execs.length})`}>
             {execs.length ? (
-              <div className="overflow-hidden rounded-md border border-border">
+              <div className="overflow-x-auto rounded-md border border-border">
                 <table className="w-full text-[12px]">
                   <thead className="bg-surface-2 text-[10.5px] uppercase tracking-wide text-subtle">
                     <tr>

@@ -52,7 +52,7 @@ export function ConnectHintsCard() {
             <div className="flex items-baseline gap-2 text-[12.5px] font-medium">
               {h.name} <span className="font-mono text-[10.5px] text-subtle">{id}</span>
             </div>
-            <dl className="mt-1 grid grid-cols-[56px_1fr] gap-x-2 gap-y-0.5 text-[11.5px]">
+            <dl className="mt-1 grid grid-cols-[56px_minmax(0,1fr)] gap-x-2 gap-y-0.5 break-words text-[11.5px]">
               <dt className="text-subtle">install</dt>
               <dd className="select-all font-mono text-muted">{h.install}</dd>
               <dt className="text-subtle">connect</dt>
@@ -253,7 +253,7 @@ export function ProviderSettingsCard() {
                     options={roleOptions}
                     placeholder="Role"
                     ariaLabel="Role"
-                    className="h-7 w-64"
+                    className="h-7 w-32 sm:w-64"
                   />
                   <Input
                     value={model}
@@ -261,7 +261,7 @@ export function ProviderSettingsCard() {
                     placeholder="model"
                     aria-label="Ollama model"
                     list="ollama-models"
-                    className="h-7 flex-1 font-mono text-[12px]"
+                    className="h-7 min-w-0 flex-1 font-mono text-[12px]"
                   />
                   <Button size="icon-sm" variant="ghost" onClick={() => set({ roleModels: draft.roleModels.filter((_, j) => j !== i) })} aria-label="Remove role model">
                     <Trash2 />

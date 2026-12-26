@@ -19,7 +19,7 @@ export default function ProvidersPage() {
   const pastCooldowns = (data?.cooldowns ?? []).filter((c) => c.cooldownUntil <= now);
 
   return (
-    <div className="mx-auto max-w-[1600px] space-y-4 p-6">
+    <div className="mx-auto max-w-[1600px] space-y-4 p-4 sm:p-6">
       <PageHeader title="Providers" icon={<Cpu />} description="AI coding CLIs detected automatically on each worker (at start, every few minutes and on Re-detect). Routing follows each project's preference order and falls back automatically on rate limits or failures." />
 
       <div className="flex gap-2.5 rounded-lg border border-sky-500/25 bg-sky-500/6 px-4 py-3 text-[12.5px] text-sky-100/90">
@@ -90,7 +90,7 @@ export default function ProvidersPage() {
           <CardHeader title="Provider statistics" description="All executions routed to each provider" />
           {data?.stats.length ? (
             <div className="overflow-x-auto">
-              <table className="w-full text-[12.5px]">
+              <table className="w-full min-w-[640px] text-[12.5px]">
                 <thead className="text-[10.5px] uppercase tracking-wide text-subtle">
                   <tr className="border-b border-border">
                     <th className="px-4 py-2 text-left font-medium">Provider</th>

@@ -125,7 +125,7 @@ function Inner({ tasks, executions, selectedId, onSelect, height }: Props) {
       >
         <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#1c2740" />
         <Controls showInteractive={false} position="bottom-left" />
-        {count > 8 && <MiniMap pannable zoomable nodeColor={(n) => TONE_HEX[toneOf((n.data as TaskNodeData).task.status)]} maskColor="rgb(7 11 19 / 0.7)" />}
+        {count > 8 && <MiniMap className="max-lg:hidden" pannable zoomable nodeColor={(n) => TONE_HEX[toneOf((n.data as TaskNodeData).task.status)]} maskColor="rgb(7 11 19 / 0.7)" />}
       </ReactFlow>
     </div>
   );
