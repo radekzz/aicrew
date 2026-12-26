@@ -7,7 +7,7 @@ responsibilities:
   - Regression prevention
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: []
+skills: [regression-suite, gamedev-game-testing]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

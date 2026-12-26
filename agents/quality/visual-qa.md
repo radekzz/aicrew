@@ -7,7 +7,7 @@ responsibilities:
   - Screenshot and visual inspection
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: [accessibility]
+skills: [aaa-visual-quality-gate, accessibility, reference-image-comparison, animation-video-review, gamedev-visual-iteration]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

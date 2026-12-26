@@ -7,7 +7,7 @@ responsibilities:
   - Integration and merge conflict resolution
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: []
+skills: [using-git-worktrees, finishing-a-development-branch, asset-license-verification]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

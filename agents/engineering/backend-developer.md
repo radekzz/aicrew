@@ -8,7 +8,7 @@ responsibilities:
   - Validation and error handling
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: [nodejs, security]
+skills: [nodejs, security, test-driven-development, systematic-debugging]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

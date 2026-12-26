@@ -8,7 +8,7 @@ responsibilities:
   - Replanning when the plan no longer fits reality
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: []
+skills: [gamedev-orchestrator, writing-plans, dispatching-parallel-agents, agent-context-management, autonomous-iteration-loop]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results

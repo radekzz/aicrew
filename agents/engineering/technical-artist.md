@@ -7,7 +7,7 @@ responsibilities:
   - Asset integration and visual pipelines
 preferredProviders: [claude-code, codex]
 requiredCapabilities: []
-skills: [blender]
+skills: [blender, gamedev-blender-headless, character-clipping-detection, autonomous-iteration-loop, gamedev-texture-authoring]
 qualityRequirements:
   - Output must be grounded in the actual repository and evidence
   - No placeholders, mocks in production code or fabricated results
