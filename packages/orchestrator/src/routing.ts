@@ -32,6 +32,8 @@ export interface RouteInput {
   /** Installation-wide Ollama model per role. */
   ollamaRoleModels?: Record<string, string>;
   needsVision?: boolean;
+  /** The user attached images the task should take into account: prefer providers that can see them (others still allowed). */
+  prefersVision?: boolean;
   /** The project has connected MCP servers: prefer providers that can use them (others still allowed). */
   needsMcp?: boolean;
   /** Provider that produced the work under review: reviews prefer a different one. */
@@ -87,6 +89,10 @@ export function routeProvider(input: RouteInput): RouteDecision | null {
     if (input.needsMcp && MCP_PROVIDERS.has(ps.id) && input.avoidProvider !== ps.id) {
       score += 50;
       reasons.push("supports the project's MCP servers");
+    }
+    if (input.prefersVision && traits.vision) {
+      score += 100;
+      reasons.push("can see the attached images");
     }
     const st = input.stats.find((s) => s.provider === ps.id && s.taskType === task.type);
     if (st && st.total >= 3) {

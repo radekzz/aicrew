@@ -33,6 +33,7 @@ import {
   BUILTIN_PROVIDERS,
   WORKER_CAPABILITIES,
   isValidModelId,
+  sniffImageType,
   ProviderSettingsInput,
   WorkerRegistration,
   MAX_LEASE_SLOTS,
@@ -217,13 +218,20 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     const { reason } = z.object({ reason: z.string().min(1).max(4000) }).parse(req.body);
     return orchestrator.replanProject(req.params.id, reason);
   });
-  /** "Add input": new requirements, changes or answers for a running or finished project (text + text-file attachments). */
-  app.post<{ Params: { id: string } }>("/api/projects/:id/inputs", { bodyLimit: 4 * 1024 * 1024 }, async (req, reply) => {
+  /** "Add input": new requirements, changes or answers for a running or finished project (text + attached text files and images). */
+  app.post<{ Params: { id: string } }>("/api/projects/:id/inputs", { bodyLimit: 25 * 1024 * 1024 }, async (req, reply) => {
     const input = orchestrator.addInput(req.params.id, req.body);
     store.audit({ projectId: input.projectId, actor: "admin", action: "project.input", detail: `input #${input.seq} (${input.text.length} chars, ${input.attachments.length} attachment(s))` });
     return reply.code(201).send(input);
   });
   app.get<{ Params: { id: string } }>("/api/projects/:id/inputs", async (req) => orchestrator.listInputs(req.params.id));
+  app.get<{ Params: { id: string; seq: string; name: string } }>("/api/projects/:id/inputs/:seq/images/:name", async (req, reply) => {
+    const image = orchestrator.inputImage(req.params.id, Number(req.params.seq), req.params.name);
+    if (!image) throw new NotFoundError("image not found");
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
+    return reply.type(sniffImageType(image) ?? "application/octet-stream").send(image);
+  });
   /** Lets delivery update the main branch of a project waiting for approval (settings.deliveryRequiresApproval). */
   app.post<{ Params: { id: string } }>("/api/projects/:id/approve-delivery", async (req) => {
     const p = orchestrator.approveDelivery(req.params.id);
@@ -631,6 +639,17 @@ export async function startControlPlane(cfg: StudioConfig, opts: { listen?: bool
     if (!resolve(file).startsWith(resolve(cfg.artifactsDir))) return reply.code(400).send({ error: "bad name" });
     writeFileSync(file, Buffer.from(body.contentBase64, "base64"));
     return { storedPath: file };
+  });
+
+  /** An image of a user input, for the worker whose agent should see it (only inputs of the leased task's project). */
+  app.post<{ Params: { id: string } }>("/api/worker/executions/:id/input-image", async (req, reply) => {
+    const body = z.object({ leaseToken: z.string(), seq: z.number().int(), name: z.string().max(200) }).parse(req.body);
+    const ex = store.getExecution(req.params.id);
+    const task = ex ? store.getTask(ex.taskId) : undefined;
+    if (!ex || !task || task.leaseToken !== body.leaseToken) return reply.code(403).send({ error: "invalid lease" });
+    const image = orchestrator.inputImage(ex.projectId, body.seq, body.name);
+    if (!image) throw new NotFoundError("image not found");
+    return { contentBase64: image.toString("base64") };
   });
 
   // ---------------------------------------------------------------- static dashboard

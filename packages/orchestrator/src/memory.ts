@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { slugify } from "@aicrew/shared";
 import type { Store } from "@aicrew/persistence";
@@ -34,6 +34,21 @@ export class ProjectMemory {
 
   get(projectId: string, path: string): string | null {
     return this.store.getDoc(projectId, path);
+  }
+
+  /**
+   * Stores a binary file (an image of a user input). Only the memory folder holds it: the database
+   * keeps text documents. So, unlike in put, a failed write is an error.
+   */
+  putFile(projectId: string, path: string, content: Buffer): void {
+    const file = join(this.dir(projectId), path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  }
+
+  getFile(projectId: string, path: string): Buffer | null {
+    const file = join(this.dir(projectId), path);
+    return existsSync(file) ? readFileSync(file) : null;
   }
 
   addDecision(projectId: string, title: string, body: string): string {

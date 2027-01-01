@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Store } from "@aicrew/persistence";
 import { Catalog, Orchestrator } from "@aicrew/orchestrator";
-import { ensureConfigFile, inputAttachmentNameProblem, loadConfig, sanitizeAttachmentName, type WorkerRegistration } from "@aicrew/shared";
+import { buildRuntimeContext } from "@aicrew/agent-runtime";
+import { ensureConfigFile, inputAttachmentNameProblem, loadConfig, sanitizeAttachmentName, uniqueAttachmentName, type LeasedTask, type WorkerRegistration } from "@aicrew/shared";
 import { userInputsText } from "../../packages/orchestrator/src/prompts.ts";
 import { startControlPlane } from "@aicrew/control-plane";
 
@@ -612,7 +613,10 @@ describe("user inputs: review fixes", () => {
     expect(long.length).toBe(120);
     expect(long.endsWith(".yaml")).toBe(true);
     for (const n of ["Žluťoučký kůň.md", "_notes.txt", ".env.txt", "€€.md", long]) expect(inputAttachmentNameProblem(sanitizeAttachmentName(n))).toBeNull();
-    expect(inputAttachmentNameProblem(sanitizeAttachmentName("photo.png"))).toMatch(/only text files/);
+    expect(inputAttachmentNameProblem(sanitizeAttachmentName("photo.PNG"))).toBeNull();
+    expect(inputAttachmentNameProblem(sanitizeAttachmentName("scan.pdf"))).toMatch(/only images .* and text files/);
+    expect(uniqueAttachmentName("image.png", [])).toBe("image.png");
+    expect(uniqueAttachmentName("image.png", ["Image.png", "image-2.png"])).toBe("image-3.png");
 
     const big = (seq: number) => ({ seq, createdAt: 0, text: `t${seq} ${"y".repeat(9000)}`, status: "pending", decision: null, summary: null, question: null, attachments: [{ name: "a.md", content: "z".repeat(9000) }] });
     for (const budget of [1500, 5000, 16_000]) {
@@ -621,6 +625,68 @@ describe("user inputs: review fixes", () => {
       expect((out.match(/<untrusted /g) ?? []).length).toBe((out.match(/<\/untrusted>/g) ?? []).length);
       expect(out).toContain("### User input 3");
     }
+  });
+});
+
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+const png = (name: string, bytes = PNG) => ({ name, content: bytes.toString("base64"), encoding: "base64" });
+
+describe("user inputs: images", () => {
+  it("stores images as files and hands them to agents (the triaged input's first, at most 10)", () => {
+    const p = implementing();
+    const rec = orch.addInput(p.id, { text: "Make it look like this.", attachments: [png("mockup.png"), { name: "notes.md", content: "blue header" }] });
+    expect(rec.attachments[0]).toEqual({ name: "mockup.png", size: PNG.length, path: "inputs/input-1/mockup.png" });
+    expect(readFileSync(join(orch.memory.dir(p.id), "inputs/input-1/mockup.png")).equals(PNG)).toBe(true);
+    expect(store.getDoc(p.id, "inputs/input-1/mockup.png")).toBeNull();
+    expect(orch.memory.get(p.id, "requirements.md")).toContain("`inputs/input-1/mockup.png`");
+    orch.addInput(p.id, { text: "More.", attachments: Array.from({ length: 10 }, (_, i) => png(`m${i}.png`)) });
+
+    const tri = leaseKey("input-1-triage").agent!;
+    expect(tri.inputImages).toHaveLength(10);
+    expect(tri.inputImages[0]).toEqual({ seq: 1, name: "mockup.png" });
+    expect(tri.prompt).toContain("Image mockup.png: look at the file input-1/mockup.png");
+    expect(tri.prompt).toContain("Image m9.png (not provided to this task");
+    expect(tri.prompt).toContain("blue header");
+    expect(tri.prompt).not.toContain(PNG.toString("base64"));
+    expect(orch.inputImage(p.id, 1, "notes.md")).toBeNull();
+    expect(orch.inputImage(p.id, 1, "../../requirements.md")).toBeNull();
+  });
+
+  it("prefers a provider with vision for the triage of an input with images only", () => {
+    const provider = (id: string, vision: boolean) => ({ ...worker("w").providers[0], id, traits: { codeEditing: true, structured: true, maxComplexity: 3, vision } });
+    for (const [attachments, expected] of [[[], "blind"], [[png("a.png")], "seeing"]] as const) {
+      const p = implementing({ providerPreferences: ["blind", "seeing"] });
+      orch.registerWorker({ ...worker("w"), providers: [provider("blind", false), provider("seeing", true)] });
+      orch.addInput(p.id, { text: "x", attachments });
+      const l = orch.lease("w", 8).find((x) => x.project.id === p.id && x.task.key === "input-1-triage")!;
+      expect(l.agent!.provider).toBe(expected);
+    }
+  });
+
+  it("saves images in the worktree's scratch folder, reports missing ones and never follows links", async () => {
+    const lease = (cwd: string, names: string[]) =>
+      ({ task: { type: "implement", title: "t", description: "", branch: "b", input: {} }, project: { integrationBranch: "i", repoPath: cwd }, agent: { inputImages: names.map((name) => ({ seq: 1, name })) } }) as unknown as LeasedTask;
+    const fetch = async (_seq: number, name: string) => {
+      if (name === "gone.png") throw new Error("HTTP 404");
+      return PNG;
+    };
+    const ws = join(dir, "ws");
+    mkdirSync(ws);
+    const ctx = await buildRuntimeContext(lease(ws, ["a.png", "gone.png", "../../../evil.png"]), ws, fetch);
+    const file = join(ws, ".studio/tmp/user-images/input-1/a.png");
+    expect(ctx.images).toEqual([file]);
+    expect(readFileSync(file).equals(PNG)).toBe(true);
+    expect(ctx.text).toContain(`input-1/a.png: ${file}`);
+    expect(ctx.text).toContain("input-1/gone.png: NOT AVAILABLE");
+    expect(existsSync(join(ws, ".studio/evil.png"))).toBe(false);
+
+    const linked = join(dir, "linked");
+    const outside = join(dir, "outside");
+    mkdirSync(join(linked, ".studio"), { recursive: true });
+    mkdirSync(outside);
+    symlinkSync(outside, join(linked, ".studio/tmp"));
+    expect((await buildRuntimeContext(lease(linked, ["a.png"]), linked, fetch)).images).toEqual([]);
+    expect(readdirSync(outside)).toEqual([]);
   });
 });
 
@@ -649,7 +715,16 @@ describe("user inputs: API", () => {
       const binary = await post({ text: "see file", attachments: [{ name: "image.txt", content: "PNG\u0000\u0001\u0002binary" }] });
       expect(binary.statusCode).toBe(400);
       expect(JSON.stringify(binary.json())).toMatch(/binary content is not supported/);
-      expect((await post({ text: "x", attachments: [{ name: "photo.png", content: "abc" }] })).statusCode).toBe(400);
+      for (const bad of [
+        { name: "photo.png", content: "abc" },
+        { name: "photo.png", content: "not base64!", encoding: "base64" },
+        { ...png("photo.png"), content: Buffer.from("<svg/>").toString("base64") },
+        png("photo.jpg"),
+        png("notes.md"),
+        png("big.png", Buffer.concat([PNG, Buffer.alloc(5 * 1024 * 1024)])),
+      ])
+        expect((await post({ text: "x", attachments: [bad] })).statusCode, bad.name).toBe(400);
+      expect((await post({ text: "x", attachments: Array.from({ length: 11 }, (_, i) => png(`p${i}.png`)) })).statusCode).toBe(400);
       expect((await post({ text: "x", attachments: [{ name: "../etc/passwd.txt", content: "abc" }] })).statusCode).toBe(400);
       expect((await post({ text: "x", attachments: [{ name: ".env.txt", content: "abc" }] })).statusCode).toBe(400);
       expect((await post({ text: "x", attachments: [{ name: "big.txt", content: "a".repeat(256 * 1024 + 1) }] })).statusCode).toBe(400);
@@ -661,11 +736,21 @@ describe("user inputs: API", () => {
       expect((await post({ text: "x" }, "prj_missing")).statusCode).toBe(404);
       expect((await cp.app.inject({ method: "POST", url: `/api/projects/${id}/inputs`, payload: { text: "x" } })).statusCode).toBe(401);
 
+      // Close to the size limits: the request body limit leaves room for base64.
+      const large = await post({ text: "See the pictures.", attachments: [1, 2, 3].map((n) => png(`shot ${n}.png`, Buffer.concat([PNG, Buffer.alloc(4.9 * 1024 * 1024)]))) });
+      expect(large.statusCode).toBe(201);
+      const url = `/api/projects/${id}/inputs/2/images/shot%201.png`;
+      const img = await cp.app.inject({ method: "GET", url, headers: h });
+      expect(img.headers["content-type"]).toBe("image/png");
+      expect(img.rawPayload.subarray(0, PNG.length).equals(PNG)).toBe(true);
+      expect((await cp.app.inject({ method: "GET", url })).statusCode).toBe(401);
+      expect((await cp.app.inject({ method: "GET", url: `/api/projects/${id}/inputs/1/images/notes.md`, headers: h })).statusCode).toBe(404);
+
       await cp.app.inject({ method: "POST", url: `/api/projects/${id}/cancel`, headers: h, payload: {} });
       const cancelled = await post({ text: "too late" });
       expect(cancelled.statusCode).toBe(400);
       expect(cancelled.json().error).toMatch(/cancelled project/);
-      expect(cp.store.listInputs(id)).toHaveLength(1);
+      expect(cp.store.listInputs(id)).toHaveLength(2);
     } finally {
       await cp.close();
     }

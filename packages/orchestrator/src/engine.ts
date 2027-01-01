@@ -33,6 +33,7 @@ import {
   TASK_PRIORITY,
   TRANSIENT_ENVIRONMENT_FAILURE,
   clampTaskPriority,
+  isImageAttachmentName,
   type GlobalProviderSettings,
   type Heartbeat,
   type LeasedTask,
@@ -51,7 +52,7 @@ import { selectSkills } from "@aicrew/skills-engine";
 import type { Catalog } from "./catalog.ts";
 import { ProjectMemory } from "./memory.ts";
 import { effectiveProviderPrefs, routeProvider, routingContext } from "./routing.ts";
-import { isEffectiveReplan, keptChain, keptOnReplan, keptTargetIds, systemPrompt, taskPrompt } from "./prompts.ts";
+import { isEffectiveReplan, keptChain, keptOnReplan, keptTargetIds, selectInputImages, systemPrompt, taskPrompt } from "./prompts.ts";
 import { compareLeaseRank, criticalPathWeights, RETRY_BACKOFF_CAP_SECONDS, RETRY_HOLD_WINDOW_MS } from "./scheduling.ts";
 import { defaultOptionalGates, evaluateGates, repairRoleForGate } from "./gates.ts";
 import { blockerReport, finalReport, renderAcceptance, renderRequirements } from "./reports.ts";
@@ -590,6 +591,11 @@ export class Orchestrator {
       const created = this.store.createInput({ projectId, text: req.text });
       const attachments = req.attachments.map((a) => {
         const path = `inputs/input-${created.seq}/${a.name}`;
+        if (a.encoding === "base64") {
+          const bytes = Buffer.from(a.content, "base64");
+          this.memory.putFile(projectId, path, bytes);
+          return { name: a.name, size: bytes.length, path };
+        }
         this.memory.put(projectId, path, a.content);
         return { name: a.name, size: Buffer.byteLength(a.content, "utf8"), path };
       });
@@ -626,6 +632,12 @@ export class Orchestrator {
   listInputs(projectId: string): ProjectInputRecord[] {
     this.mustProject(projectId);
     return this.store.listInputs(projectId);
+  }
+
+  /** An image attached to a user input. Only names recorded with the input are looked up. */
+  inputImage(projectId: string, seq: number, name: string): Buffer | null {
+    const a = this.store.listInputs(projectId).find((i) => i.seq === seq)?.attachments.find((x) => x.name === name);
+    return a && isImageAttachmentName(a.name) ? this.memory.getFile(projectId, a.path) : null;
   }
 
   /**
@@ -1037,6 +1049,8 @@ export class Orchestrator {
       defaultModels: globalProviders.models,
       ollamaRoleModels: globalProviders.ollamaRoleModels,
       needsVision: task.type === "visual-review",
+      // These decide what the images mean for the project; later tasks also get their written result.
+      prefersVision: [TRIAGE, "analysis", "planning"].includes(task.type) && selectInputImages(this.store.listInputs(p.id), task).length > 0,
       needsMcp: mcpServers.length > 0,
       avoidProvider: avoid,
       ...rctx,
@@ -1262,6 +1276,7 @@ export class Orchestrator {
           allowNetwork: p.settings.autonomy.allowNetworkForAgents,
           resumeSessionId: resume?.provider === provider ? (resume.sessionId ?? null) : null,
           mcpServers,
+          inputImages: selectInputImages(this.store.listInputs(p.id), task),
         };
         this.store.addEvent({
           projectId: p.id,
@@ -2615,7 +2630,9 @@ export class Orchestrator {
       .listLessons(50)
       .filter((l) => l.status === "accepted")
       .map((l) => l.text);
-    const userInputs = this.store.listInputs(p.id).map((i) => ({
+    const inputs = this.store.listInputs(p.id);
+    const images = new Set(selectInputImages(inputs, task).map((i) => `${i.seq}/${i.name}`));
+    const userInputs = inputs.map((i) => ({
       seq: i.seq,
       createdAt: i.createdAt,
       text: i.text,
@@ -2623,7 +2640,11 @@ export class Orchestrator {
       decision: i.decision,
       summary: i.summary,
       question: i.question,
-      attachments: i.attachments.map((a) => ({ name: a.name, content: this.store.getDoc(p.id, a.path) ?? "" })),
+      attachments: i.attachments.map((a) =>
+        isImageAttachmentName(a.name)
+          ? { name: a.name, content: "", image: images.has(`${i.seq}/${a.name}`) ? ("provided" as const) : ("omitted" as const) }
+          : { name: a.name, content: this.store.getDoc(p.id, a.path) ?? "" },
+      ),
     }));
     // A task blocked by its review and then retried runs itself again (no repair task carries the findings).
     const open = ["implement", "docs"].includes(task.type) ? this.store.listFindings(p.id).filter((f) => f.taskId === task.id && f.source === "review" && f.status === "open" && f.blocking) : [];

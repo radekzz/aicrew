@@ -91,6 +91,13 @@ export function wsUrl(): string {
   return `${proto}//${window.location.host}/ws?token=${encodeURIComponent(getToken() ?? "")}`;
 }
 
+/** Loads an image that needs the bearer header (an <img> cannot send it). */
+export async function fetchImage(path: string): Promise<Blob> {
+  const res = await fetch(path, { headers: { authorization: `Bearer ${getToken() ?? ""}` } });
+  if (!res.ok) throw new ApiError(res.status, `Image could not be loaded (${res.status})`, null);
+  return res.blob();
+}
+
 /** Downloads a JSON/text endpoint (which needs the bearer header) as a file. */
 export async function downloadAuthenticated(path: string, filename: string): Promise<void> {
   const res = await fetch(path, { headers: { authorization: `Bearer ${getToken() ?? ""}` } });

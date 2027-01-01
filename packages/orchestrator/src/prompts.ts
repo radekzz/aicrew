@@ -1,4 +1,4 @@
-import { isStudioVerifiedAdapter, packContext, TASK_PRIORITY, truncateMiddle, TERMINAL_TASK_STATUSES, WORKER_CAPABILITIES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
+import { isImageAttachmentName, isStudioVerifiedAdapter, packContext, TASK_PRIORITY, truncateMiddle, TERMINAL_TASK_STATUSES, WORKER_CAPABILITIES, type AgentDefinition, type ContextSection } from "@aicrew/shared";
 import type { CriterionRow, FindingRow, Project, Task } from "@aicrew/persistence";
 import type { Skill } from "@aicrew/skills-engine";
 import { UNTRUSTED_CONTENT_NOTICE, untrusted } from "@aicrew/security";
@@ -69,7 +69,26 @@ export interface PromptUserInput {
   decision: string | null;
   summary: string | null;
   question: string | null;
-  attachments: Array<{ name: string; content: string }>;
+  /** `image` is set for images: "provided" = the worker hands the file to this agent. Their content is empty. */
+  attachments: Array<{ name: string; content: string; image?: "provided" | "omitted" }>;
+}
+
+/** Most images of user inputs one agent gets (each one costs context). */
+export const INPUT_IMAGES_PER_AGENT = 10;
+
+/** Images of the user inputs for a task: those of the input being triaged first, then the newest inputs'. */
+export function selectInputImages(inputs: Array<{ seq: number; attachments: Array<{ name: string }> }>, task: Task): Array<{ seq: number; name: string }> {
+  const first = task.type === "input-triage" ? Number(task.input.inputSeq) : null;
+  return [...inputs]
+    .sort((a, b) => Number(b.seq === first) - Number(a.seq === first) || b.seq - a.seq)
+    .flatMap((i) => i.attachments.filter((a) => isImageAttachmentName(a.name)).map((a) => ({ seq: i.seq, name: a.name })))
+    .slice(0, INPUT_IMAGES_PER_AGENT);
+}
+
+function imageLine(seq: number, a: { name: string; image?: "provided" | "omitted" }): string {
+  return a.image === "provided"
+    ? `Image ${a.name}: look at the file input-${seq}/${a.name} listed in the runtime context under "Images attached to user inputs"`
+    : `Image ${a.name} (not provided to this task: only the ${INPUT_IMAGES_PER_AGENT} most relevant images are)`;
 }
 
 /** Character budget of the user-inputs section; the newest inputs are kept first. */
@@ -88,7 +107,7 @@ export function userInputsText(inputs: PromptUserInput[], budget = USER_INPUTS_B
     // Content is truncated BEFORE it is wrapped, so a cut never goes through the untrusted-data tags.
     const build = (textMax: number, attMax: number) => {
       const atts = i.attachments
-        .map((a) => (attMax > 0 ? `Attachment ${a.name}:\n${untrusted(`input-${i.seq}:${a.name}`, truncateMiddle(a.content, attMax))}` : `Attachment ${a.name} (omitted for length; in project memory)`))
+        .map((a) => (a.image ? imageLine(i.seq, a) : attMax > 0 ? `Attachment ${a.name}:\n${untrusted(`input-${i.seq}:${a.name}`, truncateMiddle(a.content, attMax))}` : `Attachment ${a.name} (omitted for length; in project memory)`))
         .join("\n\n");
       return `### User input ${i.seq} (${new Date(i.createdAt).toISOString()}) [${state}]\n${untrusted(`user input ${i.seq}`, truncateMiddle(i.text, textMax))}${atts ? `\n\n${atts}` : ""}`;
     };
@@ -208,7 +227,7 @@ export function taskPrompt(inp: PromptInputs): string {
       sections.push({
         title: "User input to triage",
         priority: 0,
-        content: `User input #${mine.seq}:\n${untrusted(`user input ${mine.seq}`, mine.text)}${mine.attachments.map((a) => `\n\nAttachment ${a.name}:\n${untrusted(`input-${mine.seq}:${a.name}`, truncateMiddle(a.content, 20_000))}`).join("")}`,
+        content: `User input #${mine.seq}:\n${untrusted(`user input ${mine.seq}`, mine.text)}${mine.attachments.map((a) => a.image ? `\n\n${imageLine(mine.seq, a)}` : `\n\nAttachment ${a.name}:\n${untrusted(`input-${mine.seq}:${a.name}`, truncateMiddle(a.content, 20_000))}`).join("")}`,
         minChars: 8000,
       });
     }

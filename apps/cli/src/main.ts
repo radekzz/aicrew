@@ -3,7 +3,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statfsSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import { basename, join, resolve } from "node:path";
-import { ensureConfigFile, findRepoRoot, inputAttachmentNameProblem, loadConfig, sanitizeAttachmentName, studioHome, type StudioConfig } from "@aicrew/shared";
+import { ensureConfigFile, findRepoRoot, inputAttachmentNameProblem, isImageAttachmentName, loadConfig, sanitizeAttachmentName, studioHome, type StudioConfig } from "@aicrew/shared";
 import { Store } from "@aicrew/persistence";
 import { sandboxSupport } from "@aicrew/security";
 import { createProviderRegistry } from "@aicrew/providers";
@@ -276,8 +276,8 @@ async function project(): Promise<void> {
       console.error('usage: studio project input ID --text "..." [--file PATH]...');
       process.exit(1);
     }
-    // Every --file is attached as a text file (the server rejects binary content and unsupported types).
-    const attachments: Array<{ name: string; content: string }> = [];
+    // Every --file is attached as an image or a text file, by its extension (the server rejects other content).
+    const attachments: Array<{ name: string; content: string; encoding: "utf8" | "base64" }> = [];
     process.argv.forEach((a, i) => {
       if (a !== "--file") return;
       const path = process.argv[i + 1];
@@ -286,7 +286,8 @@ async function project(): Promise<void> {
       const problem = inputAttachmentNameProblem(name);
       if (problem) throw new Error(`${path}: ${problem}`);
       if (name !== basename(path)) console.log(c.dim(`${basename(path)} is attached as ${name}`));
-      attachments.push({ name, content: readFileSync(resolve(path), "utf8") });
+      const encoding = isImageAttachmentName(name) ? "base64" : "utf8";
+      attachments.push({ name, content: readFileSync(resolve(path), encoding), encoding });
     });
     const r = (await api(`/api/projects/${id}/inputs`, { text, attachments })) as { seq: number; status: string };
     console.log(c.ok(`input #${r.seq} added (${r.status}); the crew triages it next`));

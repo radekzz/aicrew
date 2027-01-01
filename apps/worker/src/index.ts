@@ -284,6 +284,7 @@ export class WorkerRuntime {
       workerCapabilities: this.caps(),
       log: push,
       upload: (a) => this.upload(lease, a),
+      fetchInputImage: (seq, name) => this.fetchInputImage(lease, seq, name),
       signal: abort.signal,
     })
       .then(async (c) => {
@@ -354,6 +355,18 @@ export class WorkerRuntime {
       contentBase64: readFileSync(a.workerPath).toString("base64"),
     });
     return res.storedPath;
+  }
+
+  private async fetchInputImage(lease: LeasedTask, seq: number, name: string): Promise<Buffer> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const r = await this.api<{ contentBase64: string }>(`/api/worker/executions/${lease.executionId}/input-image`, { leaseToken: lease.leaseToken, seq, name });
+        return Buffer.from(r.contentBase64, "base64");
+      } catch (e) {
+        if (attempt >= 3) throw e;
+        await sleep(1000 * attempt);
+      }
+    }
   }
 
   /** Graceful shutdown: stop leasing, cancel running work (re-queued without penalty), report, exit. */

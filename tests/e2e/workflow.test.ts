@@ -34,6 +34,7 @@ let projectsRoot: string;
 let cfg: StudioConfig;
 let cp: ControlPlane;
 let worker: WorkerRuntime;
+const SKETCH = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const quiet = { logger: false as const };
 let completedId: string | null = null;
 
@@ -195,7 +196,7 @@ describe("autonomous workflow (scripted provider)", () => {
       question: null,
     };
     const before = await api<{ tasks: Array<{ key: string; status: string }> }>(`/api/projects/${id}`);
-    const input = await api<{ seq: number; status: string }>(`/api/projects/${id}/inputs`, { text: "Please also keep a changelog.", attachments: [{ name: "changelog-format.md", content: "# Format\n\n- one line per change" }] });
+    const input = await api<{ seq: number; status: string }>(`/api/projects/${id}/inputs`, { text: "Please also keep a changelog.", attachments: [{ name: "changelog-format.md", content: "# Format\n\n- one line per change" }, { name: "sketch.png", content: SKETCH, encoding: "base64" }] });
     expect(input).toMatchObject({ seq: 1, status: "pending" });
     const final = await waitFor(async () => {
       const d = await api<{ project: { status: string; blocker: string | null }; inputs: Array<{ status: string; taskKeys: string[] }> }>(`/api/projects/${id}`);
@@ -214,6 +215,8 @@ describe("autonomous workflow (scripted provider)", () => {
     // Later agents saw the input in their prompt, and it is in the requirements memory.
     expect(s.prompts?.changelog).toContain("Please also keep a changelog.");
     expect(s.prompts?.changelog).toContain("one line per change");
+    // The worker downloaded the attached image with its lease and told the agent where it is.
+    expect(s.prompts?.changelog).toMatch(/- input-1\/sketch\.png: \/.*\.studio\/tmp\/user-images\/input-1\/sketch\.png/);
     const memDir = join(cfg.dataDir, id, "project-memory");
     expect(readFileSync(join(memDir, "requirements.md"), "utf8")).toMatch(/## User input 1 \(/);
     const repo = join(cfg.projectsDir, (await api<{ project: { slug: string } }>(`/api/projects/${id}`)).project.slug);

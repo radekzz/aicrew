@@ -43,7 +43,7 @@ import {
   untrackedFiles,
 } from "@aicrew/git-manager";
 import { RUNTIME_CONTEXT_MARKER } from "@aicrew/orchestrator";
-import { buildRuntimeContext, ensureStudioExclude } from "./context.ts";
+import { buildRuntimeContext, ensureStudioExclude, type FetchInputImage } from "./context.ts";
 import { browserAvailable, runVisualChecks } from "./visual.ts";
 
 export interface ExecutorDeps {
@@ -61,6 +61,8 @@ export interface ExecutorDeps {
   log: (stream: "stdout" | "stderr" | "system" | "tool", text: string) => void;
   /** Uploads a small artifact to the control plane; returns the stored path or null. */
   upload?: (a: ArtifactRef) => Promise<string | null>;
+  /** Downloads an image of a user input named by the lease. */
+  fetchInputImage?: FetchInputImage;
   signal: AbortSignal;
 }
 
@@ -532,7 +534,7 @@ async function agentTask(lease: LeasedTask, deps: ExecutorDeps): Promise<Complet
     }
   }
 
-  const runtime = await buildRuntimeContext(lease, cwd);
+  const runtime = await buildRuntimeContext(lease, cwd, deps.fetchInputImage);
   // Function replacement: repository text may contain `$&`, `$'` etc. which a string replacement would expand.
   const prompt = a.prompt.replace(RUNTIME_CONTEXT_MARKER, () => runtime.text) + baseNote;
   const mcp = resolveMcp(a.mcpServers ?? [], provider.supportsMcp === true, deps);

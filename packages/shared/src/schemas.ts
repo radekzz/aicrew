@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { inputAttachmentNameProblem } from "./attachment-names.ts";
+import { imageTypeOfName, INPUT_IMAGE_MAX_BYTES, INPUT_IMAGES_MAX_COUNT, INPUT_IMAGES_TOTAL_MAX_BYTES, inputAttachmentNameProblem, isImageAttachmentName, sniffImageType } from "./attachment-names.ts";
 
 // ---------------------------------------------------------------------------
 // Enumerations
@@ -269,7 +269,9 @@ export function looksBinary(content: string): boolean {
 
 export const InputAttachment = z.strictObject({
   name: z.string().min(1).max(120),
+  /** Text, or base64 for images. */
   content: z.string(),
+  encoding: z.enum(["utf8", "base64"]).default("utf8"),
 });
 export type InputAttachment = z.infer<typeof InputAttachment>;
 
@@ -281,18 +283,33 @@ export const AddProjectInputRequest = z
   })
   .superRefine((v, ctx) => {
     let total = 0;
+    let images = 0;
+    let imagesTotal = 0;
     const seen = new Set<string>();
     v.attachments.forEach((a, i) => {
       const problem = inputAttachmentNameProblem(a.name);
       if (problem) ctx.addIssue({ code: "custom", path: ["attachments", i, "name"], message: `${a.name}: ${problem}` });
       if (seen.has(a.name.toLowerCase())) ctx.addIssue({ code: "custom", path: ["attachments", i, "name"], message: `${a.name}: duplicate attachment name` });
       seen.add(a.name.toLowerCase());
+      const contentIssue = (message: string) => ctx.addIssue({ code: "custom", path: ["attachments", i, "content"], message: `${a.name}: ${message}` });
+      if (isImageAttachmentName(a.name)) {
+        images++;
+        if (a.encoding !== "base64" || a.content.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(a.content)) return contentIssue("images must be sent as base64 (encoding: \"base64\")");
+        const bytes = Buffer.from(a.content, "base64");
+        imagesTotal += bytes.length;
+        if (bytes.length > INPUT_IMAGE_MAX_BYTES) contentIssue(`larger than ${INPUT_IMAGE_MAX_BYTES / 1024 / 1024} MiB`);
+        if (sniffImageType(bytes) !== imageTypeOfName(a.name)) contentIssue("the content is not an image of this type");
+        return;
+      }
+      if (a.encoding !== "utf8") return contentIssue("only images may be sent as base64");
       const size = Buffer.byteLength(a.content, "utf8");
       total += size;
       if (size > INPUT_ATTACHMENT_MAX_BYTES) ctx.addIssue({ code: "custom", path: ["attachments", i, "content"], message: `${a.name}: larger than ${INPUT_ATTACHMENT_MAX_BYTES / 1024} KiB` });
-      if (looksBinary(a.content)) ctx.addIssue({ code: "custom", path: ["attachments", i, "content"], message: `${a.name}: binary content is not supported; attach text files only` });
+      if (looksBinary(a.content)) ctx.addIssue({ code: "custom", path: ["attachments", i, "content"], message: `${a.name}: binary content is not supported; attach text files or images only` });
     });
     if (total > INPUT_ATTACHMENTS_TOTAL_MAX_BYTES) ctx.addIssue({ code: "custom", path: ["attachments"], message: `attachments total more than ${INPUT_ATTACHMENTS_TOTAL_MAX_BYTES / 1024} KiB` });
+    if (images > INPUT_IMAGES_MAX_COUNT) ctx.addIssue({ code: "custom", path: ["attachments"], message: `at most ${INPUT_IMAGES_MAX_COUNT} images per input` });
+    if (imagesTotal > INPUT_IMAGES_TOTAL_MAX_BYTES) ctx.addIssue({ code: "custom", path: ["attachments"], message: `images total more than ${INPUT_IMAGES_TOTAL_MAX_BYTES / 1024 / 1024} MiB` });
   });
 export type AddProjectInputRequest = z.infer<typeof AddProjectInputRequest>;
 
@@ -303,7 +320,7 @@ export interface ProjectInputRecord {
   /** 1-based number within the project ("User input <seq>"). */
   seq: number;
   text: string;
-  /** Metadata only; contents are stored as memory docs at `path`. */
+  /** Metadata only; contents are in project memory at `path` (text as memory docs, images as files of the memory folder). */
   attachments: Array<{ name: string; size: number; path: string }>;
   status: ProjectInputStatus;
   decision: ProjectInputDecision | null;
@@ -532,6 +549,8 @@ export const LeasedTask = z.object({
       resumeSessionId: z.string().nullable(),
       /** Names of connected MCP servers the agent may use (resolved from the worker's mcp.json). */
       mcpServers: z.array(z.string()).default([]),
+      /** Images of user inputs this agent should see; the worker downloads them into the worktree. */
+      inputImages: z.array(z.object({ seq: z.number().int(), name: z.string() })).default([]),
     })
     .nullable(),
 });

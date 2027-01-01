@@ -1,10 +1,10 @@
-import { useRef, useState } from "react";
-import { FileText, Loader2, MessageSquarePlus, Paperclip, X } from "lucide-react";
+import { useEffect, useRef, useState, type ClipboardEvent } from "react";
+import { FileText, ImageOff, Loader2, MessageSquarePlus, Paperclip, X } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { api, fetchImage } from "@/lib/api";
 import { useAction } from "@/lib/queries";
 import type { ProjectBundle, ProjectInput } from "@/lib/types";
-import { errorMessage, formatAgo, formatBytes, readFileAsText, useNow } from "@/lib/utils";
+import { errorMessage, formatAgo, formatBytes, readFileAsBase64, readFileAsText, useNow } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { FieldHint, Label, Textarea } from "@/components/ui/input";
@@ -12,9 +12,21 @@ import { Card, CardHeader } from "@/components/ui/card";
 import { Chip, StatusBadge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/misc";
 // Shared with the server (dependency-free module): names are sanitised and checked by the same rules.
-import { INPUT_ATTACHMENT_EXTENSIONS, inputAttachmentNameProblem, sanitizeAttachmentName } from "@shared/attachment-names";
+import {
+  imageTypeOfName,
+  INPUT_ATTACHMENT_EXTENSIONS,
+  INPUT_IMAGE_EXTENSIONS,
+  INPUT_IMAGE_MAX_BYTES,
+  INPUT_IMAGES_MAX_COUNT,
+  INPUT_IMAGES_TOTAL_MAX_BYTES,
+  inputAttachmentNameProblem,
+  isImageAttachmentName,
+  sanitizeAttachmentName,
+  sniffImageType,
+  uniqueAttachmentName,
+} from "@shared/attachment-names";
 
-/** Mirrors the server limits (packages/shared INPUT_* constants). */
+/** Mirrors the server limits of texts (packages/shared INPUT_* constants); image limits are imported. */
 const MAX_TEXT = 20_000;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 1024 * 1024;
@@ -32,54 +44,95 @@ interface Attachment {
   /** Name sent to the server (sanitised). */
   name: string;
   original: string;
+  /** Text, or base64 for images. */
   content: string;
   size: number;
+  image: boolean;
+}
+
+/** Files of a paste; empty when the clipboard holds text that should be pasted as text (e.g. cells, which also carry a picture). */
+function pastedFiles(data: DataTransfer): File[] {
+  const files = Array.from(data.files);
+  const names = new Set(files.map((f) => f.name));
+  const lines = data.getData("text/plain").split(/[\r\n]+/).filter(Boolean);
+  // Files copied in a file manager put their own names on the clipboard as text.
+  return lines.every((l) => names.has(l.split(/[\\/]/).pop()!)) ? files : [];
 }
 
 export function AddInputDialog({ projectId, projectStatus, onClose }: { projectId: string; projectStatus: string; onClose: () => void }) {
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
-  const [reading, setReading] = useState(false);
+  /** Running reads: a second paste may start before the first one is read. */
+  const [pendingReads, setPendingReads] = useState(0);
+  const reading = pendingReads > 0;
   const fileRef = useRef<HTMLInputElement>(null);
-  const total = files.reduce((n, f) => n + f.size, 0);
+  /** The current list, also for reads that finish later. */
+  const filesRef = useRef<Attachment[]>([]);
+  const update = (next: Attachment[]) => {
+    filesRef.current = next;
+    setFiles(next);
+  };
 
   const add = useAction({
-    fn: () => api.post(`/api/projects/${projectId}/inputs`, { text: text.trim(), attachments: files.map(({ name, content }) => ({ name, content })) }),
+    fn: () => api.post(`/api/projects/${projectId}/inputs`, { text: text.trim(), attachments: files.map(({ name, content, image }) => ({ name, content, encoding: image ? "base64" : "utf8" })) }),
     success: projectStatus === "paused" ? "Input saved - it is triaged after Resume" : "Input added - the crew triages it next",
     invalidate: [["project", projectId], ["overview"]],
     onSuccess: onClose,
   });
 
-  const addFiles = async (list: FileList | null) => {
-    if (!list?.length) return;
-    setReading(true);
-    const out: Attachment[] = [];
-    let sum = total;
-    for (const f of Array.from(list)) {
-      const name = sanitizeAttachmentName(f.name);
+  const addFiles = async (list: File[], pasted = false) => {
+    if (!list.length) return;
+    setPendingReads((n) => n + 1);
+    for (const f of list) {
+      let name = sanitizeAttachmentName(f.name);
       const problem = inputAttachmentNameProblem(name);
       if (problem) {
         toast.error(`${f.name}: ${problem}`);
         continue;
       }
-      if (f.size > MAX_FILE_BYTES) {
-        toast.error(`${f.name} is larger than ${formatBytes(MAX_FILE_BYTES)} and was skipped`);
-        continue;
-      }
-      if (sum + f.size > MAX_TOTAL_BYTES) {
-        toast.error(`${f.name}: attachments may total at most ${formatBytes(MAX_TOTAL_BYTES)}`);
+      const image = isImageAttachmentName(name);
+      const maxBytes = image ? INPUT_IMAGE_MAX_BYTES : MAX_FILE_BYTES;
+      const maxTotal = image ? INPUT_IMAGES_TOTAL_MAX_BYTES : MAX_TOTAL_BYTES;
+      if (f.size > maxBytes) {
+        toast.error(`${f.name} is larger than ${formatBytes(maxBytes)} and was skipped`);
         continue;
       }
       try {
-        out.push({ name, original: f.name, content: await readFileAsText(f), size: f.size });
-        sum += f.size;
+        if (image && sniffImageType(new Uint8Array(await f.slice(0, 16).arrayBuffer())) !== imageTypeOfName(name)) {
+          toast.error(`${f.name}: the content does not match the image type of its name`);
+          continue;
+        }
+        const content = image ? await readFileAsBase64(f) : await readFileAsText(f);
+        // Checked after reading, against the list as it is now.
+        const now = filesRef.current;
+        const same = now.filter((x) => x.image === image);
+        if (image && same.length >= INPUT_IMAGES_MAX_COUNT) {
+          toast.error(`${f.name}: at most ${INPUT_IMAGES_MAX_COUNT} images per input`);
+          continue;
+        }
+        if (same.reduce((n, x) => n + x.size, 0) + f.size > maxTotal) {
+          toast.error(`${f.name}: ${image ? "images" : "text files"} may total at most ${formatBytes(maxTotal)}`);
+          continue;
+        }
+        // Every pasted screenshot is called "image.png"; a file picked twice is the same file.
+        if (pasted) name = uniqueAttachmentName(name, now.map((x) => x.name));
+        else if (now.some((x) => x.name.toLowerCase() === name.toLowerCase())) {
+          toast.error(`${name} is already attached`);
+          continue;
+        }
+        update([...now, { name, original: pasted ? name : f.name, content, size: f.size, image }]);
       } catch (e) {
         toast.error(`Could not read ${f.name}: ${errorMessage(e)}`);
       }
     }
-    setReading(false);
-    const existing = new Set(files.map((x) => x.name.toLowerCase()));
-    setFiles([...files, ...out.filter((x) => !existing.has(x.name.toLowerCase()))]);
+    setPendingReads((n) => n - 1);
+  };
+
+  const onPaste = (e: ClipboardEvent) => {
+    const pasted = pastedFiles(e.clipboardData);
+    if (!pasted.length) return;
+    e.preventDefault();
+    void addFiles(pasted, true);
   };
 
   return (
@@ -96,7 +149,7 @@ export function AddInputDialog({ projectId, projectStatus, onClose }: { projectI
           </>
         }
       >
-        <div className="space-y-3">
+        <div className="space-y-3" onPaste={onPaste}>
           <div>
             <Label htmlFor="input-text">Input</Label>
             <Textarea
@@ -118,22 +171,28 @@ export function AddInputDialog({ projectId, projectStatus, onClose }: { projectI
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <Button variant="secondary" size="sm" onClick={() => fileRef.current?.click()} disabled={reading}>
-                {reading ? <Loader2 className="animate-spin" /> : <Paperclip />} Attach text files
+                {reading ? <Loader2 className="animate-spin" /> : <Paperclip />} Attach files
               </Button>
-              <span className="text-[11px] text-subtle">Markdown, text, JSON, CSV, YAML, XML, source code · max {formatBytes(MAX_FILE_BYTES)} each, {formatBytes(MAX_TOTAL_BYTES)} total</span>
+              <span className="text-[11px] text-subtle">
+                Images (also pasted with {/Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘V" : "Ctrl+V"}) up to {formatBytes(INPUT_IMAGE_MAX_BYTES)} each, text and source files up to {formatBytes(MAX_FILE_BYTES)} each
+              </span>
             </div>
-            <input ref={fileRef} type="file" multiple hidden accept={INPUT_ATTACHMENT_EXTENSIONS.map((e) => `.${e}`).join(",")} onChange={(e) => (void addFiles(e.target.files), (e.target.value = ""))} />
+            <input ref={fileRef} type="file" multiple hidden accept={[...INPUT_IMAGE_EXTENSIONS, ...INPUT_ATTACHMENT_EXTENSIONS].map((e) => `.${e}`).join(",")} onChange={(e) => (void addFiles(Array.from(e.target.files ?? [])), (e.target.value = ""))} />
             {files.length > 0 && (
               <ul className="mt-2 space-y-1">
                 {files.map((f) => (
                   <li key={f.name} className="flex items-center gap-2 rounded border border-border px-2 py-1 text-[12px]">
-                    <FileText className="size-3.5 text-subtle" />
+                    {f.image ? (
+                      <img src={`data:${imageTypeOfName(f.name)};base64,${f.content}`} alt="" className="size-10 shrink-0 rounded border border-border object-cover" />
+                    ) : (
+                      <FileText className="size-3.5 shrink-0 text-subtle" />
+                    )}
                     <span className="min-w-0 flex-1 truncate font-mono" title={f.original !== f.name ? `${f.original} is sent as ${f.name}` : f.name}>
                       {f.name}
                       {f.original !== f.name && <span className="ml-1.5 font-sans text-[11px] text-subtle">(from {f.original})</span>}
                     </span>
                     <span className="text-[11px] text-subtle">{formatBytes(f.size)}</span>
-                    <Button variant="ghost" size="icon-sm" aria-label={`Remove ${f.name}`} onClick={() => setFiles(files.filter((x) => x.name !== f.name))}>
+                    <Button variant="ghost" size="icon-sm" aria-label={`Remove ${f.name}`} onClick={() => update(filesRef.current.filter((x) => x.name !== f.name))}>
                       <X />
                     </Button>
                   </li>
@@ -166,6 +225,46 @@ export function InputsPanel({ data, onOpenTask }: { data: ProjectBundle; onOpenT
   );
 }
 
+/** Thumbnail of an image sent with an input; opens it in full size. */
+function InputImage({ input: i, name }: { input: ProjectInput; name: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    let gone = false;
+    let created: string | null = null;
+    fetchImage(`/api/projects/${i.projectId}/inputs/${i.seq}/images/${encodeURIComponent(name)}`)
+      .then((b) => {
+        if (!gone) setUrl((created = URL.createObjectURL(b)));
+      })
+      .catch(() => !gone && setFailed(true));
+    return () => {
+      gone = true;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [i.projectId, i.seq, name]);
+  if (failed)
+    return (
+      <span className="flex size-12 items-center justify-center rounded border border-border text-subtle" title={`${name} could not be loaded`}>
+        <ImageOff className="size-4" />
+      </span>
+    );
+  return (
+    <>
+      <button type="button" disabled={!url} onClick={() => setOpen(true)} title={name} aria-label={`Open ${name}`} className="size-12 overflow-hidden rounded border border-border bg-black/40 cursor-zoom-in">
+        {url && <img src={url} alt={name} className="h-full w-full object-cover" />}
+      </button>
+      {open && url && (
+        <Dialog open onOpenChange={setOpen}>
+          <DialogContent title={name} wide>
+            <img src={url} alt={name} className="mx-auto max-h-[75dvh] max-w-full object-contain" />
+          </DialogContent>
+        </Dialog>
+      )}
+    </>
+  );
+}
+
 function InputRow({ input: i, now, byKey, onOpenTask }: { input: ProjectInput; now: number; byKey: Map<string, { id: string }>; onOpenTask: (id: string) => void }) {
   return (
     <div className="border-b border-border/60 px-3 py-2 last:border-0">
@@ -186,6 +285,11 @@ function InputRow({ input: i, now, byKey, onOpenTask }: { input: ProjectInput; n
         <span className="ml-auto text-[10.5px] text-subtle">{formatAgo(i.createdAt, now)}</span>
       </div>
       <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[12.5px] text-[#cdd6e4]" title={i.text}>{i.text}</p>
+      {i.attachments.some((a) => isImageAttachmentName(a.name)) && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {i.attachments.filter((a) => isImageAttachmentName(a.name)).map((a) => <InputImage key={a.path} input={i} name={a.name} />)}
+        </div>
+      )}
       {i.status === "needs_decision" && i.question && (
         <div className="mt-1.5 rounded border border-violet-500/30 bg-violet-500/8 px-2 py-1 text-[12px] text-violet-200">
           <span className="font-semibold text-violet-300">Needs your decision: </span>
